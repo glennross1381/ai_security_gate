@@ -42,7 +42,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "redact_paths_and_ips": False,
         "enable_tier2_triage": True,
         "audit_log_enabled": True,
-        "audit_log_path": "logs/security_audit.jsonl",
+        "audit_log_path": "",
     },
 }
 
@@ -206,12 +206,12 @@ def _normalize_config(
     _coerce_bool(sec_cfg, "audit_log_enabled", True, warnings=warnings)
 
     raw_audit_path = sec_cfg.get("audit_log_path", sec_defaults["audit_log_path"])
-    if not isinstance(raw_audit_path, str) or not raw_audit_path.strip():
+    if not isinstance(raw_audit_path, str):
         if "audit_log_path" in sec_cfg and warnings is not None:
             warnings.append(
-                "Invalid security.audit_log_path; defaulting to 'logs/security_audit.jsonl'."
+                "Invalid security.audit_log_path; resetting to OS user-data default."
             )
-        sec_cfg["audit_log_path"] = sec_defaults["audit_log_path"]
+        sec_cfg["audit_log_path"] = ""
     else:
         sec_cfg["audit_log_path"] = raw_audit_path.strip()
 

@@ -3,20 +3,26 @@
 from __future__ import annotations
 
 import copy
+import http.server
+import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ai_security_gate.audit import (  # noqa: E402
+    _WARNED_GIT_AUDIT_PATHS,
     _restrict_file_permissions,
+    default_audit_log_path,
+    is_path_inside_git_repo,
     record_security_event,
     resolve_audit_log_path,
 )
@@ -27,6 +33,8 @@ from ai_security_gate.config import (  # noqa: E402
     load_config,
 )
 from ai_security_gate.llm_backend import (  # noqa: E402
+    _NoRedirectError,
+    _PinnedHTTPSConnection,
     _http_json,
     get_lan_bearer_token,
     normalize_backend,
@@ -34,6 +42,7 @@ from ai_security_gate.llm_backend import (  # noqa: E402
     probe_lmstudio,
     probe_ollama,
     request_chat_completion,
+    resolve_and_validate_llm_endpoint,
     validate_llm_endpoint,
 )
 from ai_security_gate.tier2_local_llm import (  # noqa: E402
@@ -137,7 +146,14 @@ class LlmEgressGuardTests(unittest.TestCase):
 
         seen_calls: list[tuple[str, str | None]] = []
 
-        def fake_http(url: str, payload=None, timeout: float = 1.0, *, bearer_token: str | None = None):
+        def fake_http(
+            url: str,
+            payload=None,
+            timeout: float = 1.0,
+            *,
+            bearer_token: str | None = None,
+            pinned_ip: str | None = None,
+        ):
             seen_calls.append((url, bearer_token))
             if "127.0.0.1:1234" in url:
                 if url.endswith("/models"):
@@ -190,6 +206,9 @@ class LlmEgressGuardTests(unittest.TestCase):
             self.assertIsNone(probe_lan_lmstudio("http://203.0.113.10:1234/v1", "llama"))
 
         with mock.patch(
+            "ai_security_gate.llm_backend.socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+        ), mock.patch(
             "ai_security_gate.llm_backend._is_tcp_open",
             return_value=True,
         ), mock.patch(
@@ -233,6 +252,99 @@ class LlmEgressGuardTests(unittest.TestCase):
             _http_json("http://127.0.0.1:1234/v1/models")
         self.assertNotIn("Authorization", captured["headers"])
 
+    def test_ssrf_ipv4_mapped_dual_dns_unspecified_and_redirects_blocked(self) -> None:
+        # IPv4-mapped IPv6 unwrapping on local and LAN scopes.
+        ok, _ = validate_llm_endpoint("http://[::ffff:127.0.0.1]:1234/v1", scope="local")
+        self.assertTrue(ok)
+        ok, _ = validate_llm_endpoint("http://[::ffff:169.254.169.254]:80/v1", scope="local")
+        self.assertFalse(ok)
+        ok, _ = validate_llm_endpoint("http://[::ffff:169.254.169.254]:80/v1", scope="lan")
+        self.assertTrue(ok)
+        ok, _ = validate_llm_endpoint("http://[::ffff:203.0.113.10]:80/v1", scope="lan")
+        self.assertFalse(ok)
+
+        # Dual-record DNS (one loopback + one disallowed IP) must fail closed on single resolution.
+        with mock.patch(
+            "ai_security_gate.llm_backend.socket.getaddrinfo",
+            return_value=[
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 1234)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.10", 1234)),
+            ],
+        ) as mock_dns:
+            ok, reason, pinned = resolve_and_validate_llm_endpoint("http://localhost:1234/v1", scope="local")
+        self.assertFalse(ok)
+        self.assertIsNone(pinned)
+        self.assertIn("203.0.113.10", reason or "")
+        self.assertEqual(mock_dns.call_count, 1)
+
+        # Unspecified and multicast IPs always rejected.
+        for bad_ip in ("0.0.0.0", "::", "224.0.0.1"):
+            af = socket.AF_INET6 if ":" in bad_ip else socket.AF_INET
+            with mock.patch(
+                "ai_security_gate.llm_backend.socket.getaddrinfo",
+                return_value=[(af, socket.SOCK_STREAM, 6, "", (bad_ip, 1234))],
+            ):
+                ok, _, pinned = resolve_and_validate_llm_endpoint("http://localhost:1234/v1", scope="local")
+            self.assertFalse(ok, f"Expected disallowed IP rejected: {bad_ip}")
+            self.assertIsNone(pinned)
+
+        # Real loopback HTTP server testing 301/302/303/307/308 rejection + Host preservation.
+        seen_hosts: list[str] = []
+        status_holder = {"code": 200}
+
+        class RedirectAndHostHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                seen_hosts.append(self.headers.get("Host", ""))
+                code = status_holder["code"]
+                if code in (301, 302, 303, 307, 308):
+                    self.send_response(code)
+                    self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                    self.end_headers()
+                    return
+                body = b'{"data": [{"id": "pinned-test-model"}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args) -> None:
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), RedirectAndHostHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for redir_code in (301, 302, 303, 307, 308):
+                status_holder["code"] = redir_code
+                with self.assertRaises(_NoRedirectError) as redir_ctx:
+                    _http_json(f"http://localhost:{port}/v1/models", timeout=2.0, pinned_ip="127.0.0.1")
+                redir_ctx.exception.close()
+                with mock.patch("sys.stderr"):
+                    self.assertIsNone(probe_lmstudio(f"http://127.0.0.1:{port}/v1", "pinned", timeout=2.0))
+
+            status_holder["code"] = 200
+            seen_hosts.clear()
+            data = _http_json(f"http://localhost:{port}/v1/models", timeout=2.0, pinned_ip="127.0.0.1")
+            self.assertEqual(data["data"][0]["id"], "pinned-test-model")
+            self.assertEqual(seen_hosts, [f"localhost:{port}"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+        # Verify _PinnedHTTPSConnection dials pinned_ip while keeping SNI server_hostname=self.host.
+        fake_sock = object()
+        fake_ctx = mock.MagicMock()
+        fake_ctx.wrap_socket.return_value = "tls-wrapped"
+        conn = _PinnedHTTPSConnection("llm.example.invalid", port=8443, pinned_ip="93.184.216.34", context=fake_ctx)
+        with mock.patch("ai_security_gate.llm_backend.socket.create_connection", return_value=fake_sock) as mock_dial:
+            conn.connect()
+        mock_dial.assert_called_once_with(("93.184.216.34", 8443), conn.timeout, conn.source_address)
+        fake_ctx.wrap_socket.assert_called_once_with(fake_sock, server_hostname="llm.example.invalid")
+        self.assertEqual(conn.sock, "tls-wrapped")
+
 
 class Tier2TriageTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -253,7 +365,14 @@ class Tier2TriageTests(unittest.TestCase):
 
         seen_prompts: list[str] = []
 
-        def fake_chunk_http(url: str, payload=None, timeout: float = 1.0, *, bearer_token=None):
+        def fake_chunk_http(
+            url: str,
+            payload=None,
+            timeout: float = 1.0,
+            *,
+            bearer_token=None,
+            pinned_ip=None,
+        ):
             if url.endswith("/models"):
                 return {"data": [{"id": "Llama-3.2-3B-Instruct-GGUF"}]}
             user_msg = payload["messages"][1]["content"]
@@ -364,15 +483,83 @@ class Tier2TriageTests(unittest.TestCase):
 
 
 class AuditLoggerTests(unittest.TestCase):
-    def test_resolve_audit_log_path_and_disabled_noop(self) -> None:
+    def test_resolve_audit_log_path_os_defaults_git_warning_and_disabled_noop(self) -> None:
+        self.assertEqual(DEFAULT_CONFIG["security"]["audit_log_path"], "")
+        self.assertEqual(resolve_audit_log_path({}), default_audit_log_path())
+        self.assertEqual(resolve_audit_log_path({"security": {"audit_log_path": ""}}), default_audit_log_path())
+
         rel_cfg = {"security": {"audit_log_path": "logs/custom.jsonl"}}
         self.assertEqual(resolve_audit_log_path(rel_cfg), PROJECT_ROOT / "logs" / "custom.jsonl")
+
+        with (
+            mock.patch("ai_security_gate.audit.os.name", "nt"),
+            mock.patch.dict(os.environ, {"LOCALAPPDATA": r"C:\TempLocalAppData"}, clear=False),
+        ):
+            self.assertEqual(
+                default_audit_log_path(),
+                Path(r"C:\TempLocalAppData") / "ai_security_gate" / "security_audit.jsonl",
+            )
+
+        class FakePosixPath:
+            @staticmethod
+            def home() -> PurePosixPath:
+                return PurePosixPath("/home/testuser")
+
+            def __new__(cls, value: str) -> PurePosixPath:
+                return PurePosixPath(value)
+
+        with (
+            mock.patch("ai_security_gate.audit.os.name", "posix"),
+            mock.patch("ai_security_gate.audit.sys.platform", "darwin"),
+            mock.patch("ai_security_gate.audit.Path", FakePosixPath),
+        ):
+            self.assertEqual(
+                default_audit_log_path(),
+                PurePosixPath("/home/testuser/Library/Application Support/ai_security_gate/security_audit.jsonl"),
+            )
+
+        with (
+            mock.patch("ai_security_gate.audit.os.name", "posix"),
+            mock.patch("ai_security_gate.audit.sys.platform", "linux"),
+            mock.patch("ai_security_gate.audit.Path", FakePosixPath),
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": "/tmp/custom-state"}, clear=False),
+        ):
+            self.assertEqual(
+                default_audit_log_path(),
+                PurePosixPath("/tmp/custom-state/ai_security_gate/security_audit.jsonl"),
+            )
+
+        with (
+            mock.patch("ai_security_gate.audit.os.name", "posix"),
+            mock.patch("ai_security_gate.audit.sys.platform", "linux"),
+            mock.patch("ai_security_gate.audit.Path", FakePosixPath),
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": "relative/ignored"}, clear=False),
+        ):
+            self.assertEqual(
+                default_audit_log_path(),
+                PurePosixPath("/home/testuser/.local/state/ai_security_gate/security_audit.jsonl"),
+            )
 
         with tempfile.TemporaryDirectory() as tmp:
             abs_path = Path(tmp) / "audit.jsonl"
             disabled_cfg = {"security": {"audit_log_enabled": False, "audit_log_path": str(abs_path)}}
             self.assertFalse(record_security_event("scan", {"blocked": False}, disabled_cfg))
             self.assertFalse(abs_path.exists())
+
+            # Explicit path inside a Git working tree warns once on stderr only.
+            repo_dir = Path(tmp) / "fake_repo"
+            (repo_dir / ".git").mkdir(parents=True)
+            git_log = repo_dir / "logs" / "audit.jsonl"
+            self.assertTrue(is_path_inside_git_repo(git_log))
+            self.assertFalse(is_path_inside_git_repo(abs_path))
+            git_cfg = {"security": {"audit_log_enabled": True, "audit_log_path": str(git_log)}}
+            _WARNED_GIT_AUDIT_PATHS.discard(git_log.resolve(strict=False))
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                self.assertTrue(record_security_event("scan", {"blocked": False}, git_cfg))
+                self.assertTrue(record_security_event("scan", {"blocked": False}, git_cfg))
+            warnings_out = err_buf.getvalue()
+            self.assertEqual(warnings_out.count("inside a Git working tree"), 1)
 
     def test_forbidden_keys_omitted_and_accidental_leaks_scrubbed(self) -> None:
         raw_secret = _synth_token("ghp", "_", "1234567890abcdefghijklmnopqrstuvwx")
@@ -538,11 +725,30 @@ class AuditLoggerTests(unittest.TestCase):
                 self.assertIn("/grant:r", argv)
                 self.assertIn("TESTDOM\\sampleuser:(F)", argv)
                 self.assertEqual(kwargs.get("creationflags"), getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                self.assertIs(kwargs.get("shell"), False)
                 self.assertGreater(kwargs.get("timeout", 0), 0)
 
             with (
                 mock.patch("ai_security_gate.audit.os.name", "nt"),
                 mock.patch("ai_security_gate.audit.subprocess.run", side_effect=OSError("icacls missing")),
+            ):
+                _restrict_file_permissions(sample_file)
+
+            with (
+                mock.patch("ai_security_gate.audit.os.name", "nt"),
+                mock.patch(
+                    "ai_security_gate.audit.subprocess.run",
+                    side_effect=subprocess.TimeoutExpired(cmd=["icacls"], timeout=2.0),
+                ),
+            ):
+                _restrict_file_permissions(sample_file)
+
+            with (
+                mock.patch("ai_security_gate.audit.os.name", "nt"),
+                mock.patch(
+                    "ai_security_gate.audit.subprocess.run",
+                    return_value=subprocess.CompletedProcess(["icacls"], returncode=5),
+                ),
             ):
                 _restrict_file_permissions(sample_file)
 

@@ -22,10 +22,10 @@ Think of `ai-security-gate` as a lightweight safety checkpoint that sits between
 
 Standalone, zero-dependency Python 3.10+ library and CLI implementing a 3-tier AI security pipeline:
 
-- **Tier 1 (`tier1_regex.py`):** Deterministic Unicode/bidi/variation-selector stripping, NFKC normalization, ReDoS-safe secret/DSN/PII redaction (emails, phone numbers, US SSNs, Luhn-checked credit cards, US ABA/labeled bank routing numbers, and labeled bank account numbers), optional user-path/IPv4 redaction, confusable/homoglyph and 8-language prompt-injection detection, encoded-payload inspection (base64, URL, HTML entity, `\xHH`, `\uHHHH`, continuous hex, Unicode Tag codepoints), HTML/CF_HTML hidden-text detection (`inspect_html_hidden_text`), and XML/ChatML/Llama-3 boundary neutralization.
-- **Tier 2 (`tier2_local_llm.py` + `llm_backend.py`):** Optional local/private-LAN/HTTPS SLM triage with bounded overlapping chunking, fail-closed JSON validation, deterministic Tier 1 floor enforcement, offline fallback, and strict endpoint egress guards.
+- **Tier 1 (`tier1/` package + `tier1_regex.py` facade):** Split into focused submodules (`normalization.py`, `redaction.py`, `html_smuggling.py`, `injections.py`) with `tier1_regex.py` re-exporting all symbols. Performs deterministic Unicode/bidi/variation-selector stripping, NFKC normalization, ReDoS-safe secret/DSN/PII redaction (emails, phone numbers, US SSNs, Luhn-checked credit cards, US ABA/labeled bank routing numbers, and labeled bank account numbers), optional user-path/IPv4 redaction, confusable/homoglyph and 8-language prompt-injection detection, bounded iterative nested-encoding inspection (depth up to 3 across base64, URL, HTML entity, `\xHH`, `\uHHHH`, and continuous hex, plus Unicode Tag codepoints), HTML/CF_HTML hidden-text detection (`inspect_html_hidden_text`), and XML/ChatML/Llama-3 boundary neutralization.
+- **Tier 2 (`tier2_local_llm.py` + `llm_backend.py`):** Optional local/private-LAN/HTTPS SLM triage with bounded overlapping chunking, fail-closed JSON validation, deterministic Tier 1 floor enforcement, offline fallback, and SSRF-hardened endpoint egress guards (no HTTP redirects, single-resolution DNS validation unwrapping IPv4-mapped IPv6, pinned-IP connections preserving `Host` and TLS SNI/cert verification).
 - **Tier 3 (`tier3_verifier.py`):** Output and command verifier with PowerShell backtick and Bash quote/backslash de-obfuscation covering destructive filesystem/SQL/cloud commands, RCE pipes, download-then-exec, reverse shells, obfuscated dynamic eval, secret exfiltration, boundary echoes, and unredacted credential leaks.
-- **Audit (`audit.py`):** Thread-safe, rotating, owner-only JSONL audit logger (POSIX `0o600` and best-effort Windows `icacls`) that records metadata/counts only and scrubs forbidden raw-content keys.
+- **Audit (`audit.py`):** Thread-safe, rotating, owner-only JSONL audit logger (POSIX `0o600` and best-effort Windows `icacls`) defaulting to the OS user-data directory (`%LOCALAPPDATA%\ai_security_gate\security_audit.jsonl`, `~/Library/Application Support/ai_security_gate/security_audit.jsonl`, or `$XDG_STATE_HOME`/`~/.local/state/ai_security_gate/security_audit.jsonl`) that records metadata/counts only, scrubs forbidden raw-content keys, and warns on stderr if explicitly configured inside a Git repository.
 
 No third-party runtime packages are required (`dependencies = []`).
 
@@ -121,7 +121,7 @@ record_security_event("scan", {"blocked": False, "findings": t1.injection_findin
 - `security.redact_paths_and_ips`: `false`
 - `security.enable_tier2_triage`: `true`
 - `security.audit_log_enabled`: `true`
-- `security.audit_log_path`: `"logs/security_audit.jsonl"`
+- `security.audit_log_path`: `""` (empty uses the OS user-data default via `default_audit_log_path()`; warns on stderr if an explicit path is inside a Git working tree)
 - `llm.backend`: `"auto"` (`auto | lmstudio | ollama | lan | deterministic`)
 - `llm.lmstudio_url`: `"http://127.0.0.1:1234/v1"` (loopback-only unless overridden for LAN)
 - `llm.ollama_url`: `"http://127.0.0.1:11434"` (loopback-only)

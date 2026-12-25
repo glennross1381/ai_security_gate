@@ -416,6 +416,35 @@ class CliEndToEndTests(unittest.TestCase):
         self.assertIn("bearer=set", text)
         self.assertIn("deterministic rule-engine READY", text)
 
+        # Doctor warns when explicit audit_log_path sits inside a Git working tree.
+        git_repo = self.tmp_dir / "repo"
+        (git_repo / ".git").mkdir(parents=True)
+        git_audit = git_repo / "audit.jsonl"
+        git_cfg = self.tmp_dir / "git_config.json"
+        git_cfg.write_text(
+            json.dumps(
+                {
+                    "security": {
+                        "injection_policy": "block",
+                        "enable_tier2_triage": False,
+                        "audit_log_enabled": True,
+                        "audit_log_path": str(git_audit),
+                    },
+                    "llm": {"backend": "deterministic", "lan_lmstudio_url": ""},
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_git = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"AI_SECURITY_GATE_CONFIG": str(git_cfg), "LAN_LLM_URL": ""}, clear=False),
+            mock.patch("ai_security_gate.cli.probe_lmstudio", return_value=None),
+            mock.patch("ai_security_gate.cli.probe_ollama", return_value=None),
+            redirect_stdout(out_git),
+        ):
+            self.assertEqual(cli_main(["doctor"]), 0)
+        self.assertIn("[WARNING: inside git repo]", out_git.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

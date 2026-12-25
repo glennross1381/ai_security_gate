@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .audit import record_security_event, resolve_audit_log_path
+from .audit import is_path_inside_git_repo, record_security_event, resolve_audit_log_path
 from .config import inspect_config_sources, load_config
 from .llm_backend import (
     get_lan_bearer_token,
@@ -358,12 +358,14 @@ def _cmd_doctor() -> int:
     )
     audit_path = resolve_audit_log_path(cfg)
     audit_state = "enabled" if sec_cfg.get("audit_log_enabled", True) else "disabled"
+    raw_audit_cfg = str(sec_cfg.get("audit_log_path", "") or "").strip()
+    git_warn = " [WARNING: inside git repo]" if (raw_audit_cfg and is_path_inside_git_repo(audit_path)) else ""
 
     print(f"Version:     {__version__}")
     print(f"Config:      {cfg_status}")
     print(f"Local cfg:   {local_status}")
     print(f"Security:    {sec_summary}")
-    print(f"Audit log:   {audit_path} ({audit_state})")
+    print(f"Audit log:   {audit_path} ({audit_state}){git_warn}")
     print(f"Backend cfg: {llm_cfg.get('backend', 'auto')} (preferred: {preferred})")
     print(f"LM Studio:   {lms_url} -> {lms_model or 'OFFLINE'}")
     print(f"Ollama:      {ol_url} -> {ol_model or 'OFFLINE'}")

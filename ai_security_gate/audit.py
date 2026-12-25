@@ -6,6 +6,7 @@ import getpass
 import json
 import os
 import subprocess
+import sys
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +16,7 @@ from .config import PROJECT_ROOT
 from .tier1_regex import redact_pii_text, redact_secrets
 
 _AUDIT_LOCK = threading.Lock()
+_WARNED_GIT_AUDIT_PATHS: set[Path] = set()
 _DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB
 _DEFAULT_BACKUP_COUNT = 3
 _MAX_STRING_LEN = 512
@@ -58,14 +60,69 @@ def _get_security_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def resolve_audit_log_path(cfg: dict[str, Any]) -> Path:
-    """Resolve configured audit log path, anchoring relative paths to the project root."""
+def default_audit_log_path() -> Path:
+    """Return the default OS user-data path for the JSONL security audit log."""
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            return Path(local_app_data) / "ai_security_gate" / "security_audit.jsonl"
+        return Path.home() / "AppData" / "Local" / "ai_security_gate" / "security_audit.jsonl"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "ai_security_gate" / "security_audit.jsonl"
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    if xdg_state and Path(xdg_state).is_absolute():
+        return Path(xdg_state) / "ai_security_gate" / "security_audit.jsonl"
+    return Path.home() / ".local" / "state" / "ai_security_gate" / "security_audit.jsonl"
+
+
+def is_path_inside_git_repo(path: Path) -> bool:
+    """Return True if path resides inside a Git working tree (any ancestor has `.git`)."""
+    try:
+        resolved = path.resolve(strict=False)
+    except OSError:
+        resolved = path
+    for candidate in (resolved, *resolved.parents):
+        try:
+            if (candidate / ".git").exists():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _get_configured_raw_audit_path(cfg: dict[str, Any]) -> str:
     sec_cfg = _get_security_cfg(cfg)
-    raw_path = str(sec_cfg.get("audit_log_path", "logs/security_audit.jsonl")).strip()
-    path = Path(raw_path or "logs/security_audit.jsonl")
+    raw = sec_cfg.get("audit_log_path", "")
+    return str(raw).strip() if raw is not None else ""
+
+
+def resolve_audit_log_path(cfg: dict[str, Any]) -> Path:
+    """Resolve configured audit log path, defaulting to OS user-data when unset."""
+    raw_path = _get_configured_raw_audit_path(cfg)
+    if not raw_path:
+        return default_audit_log_path()
+    path = Path(raw_path)
     if not path.is_absolute():
         path = PROJECT_ROOT / path
     return path
+
+
+def _warn_if_explicit_git_audit_path(raw_path: str, log_path: Path) -> None:
+    """Warn once on stderr when an explicitly configured audit path sits inside a Git repo."""
+    if not raw_path or not is_path_inside_git_repo(log_path):
+        return
+    try:
+        key = log_path.resolve(strict=False)
+    except OSError:
+        key = log_path
+    with _AUDIT_LOCK:
+        if key in _WARNED_GIT_AUDIT_PATHS:
+            return
+        _WARNED_GIT_AUDIT_PATHS.add(key)
+    print(
+        f"[audit] Warning: configured audit_log_path '{log_path}' is inside a Git working tree.",
+        file=sys.stderr,
+    )
 
 
 def _sanitize_string(value: str) -> str:
@@ -129,16 +186,19 @@ def _restrict_file_permissions(path: Path) -> None:
     if not principal:
         return
     try:
-        subprocess.run(
+        result = subprocess.run(
             ["icacls", str(path), "/inheritance:r", "/grant:r", f"{principal}:(F)"],
             capture_output=True,
             text=True,
             timeout=_ACL_TIMEOUT_SEC,
             check=False,
+            shell=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except (OSError, subprocess.SubprocessError):
-        pass
+        if result.returncode != 0:
+            return
+    except (OSError, subprocess.TimeoutExpired, subprocess.SubprocessError):
+        return
 
 
 def _rotate_if_needed(log_path: Path, max_bytes: int, backup_count: int) -> bool:
@@ -183,7 +243,9 @@ def record_security_event(
     if not sec_cfg.get("audit_log_enabled", True):
         return False
 
+    raw_path = _get_configured_raw_audit_path(cfg)
     log_path = resolve_audit_log_path(cfg)
+    _warn_if_explicit_git_audit_path(raw_path, log_path)
     safe_event = _sanitize_string(str(event or "unknown"))
     safe_payload = _sanitize_payload(payload if isinstance(payload, dict) else {})
     if not isinstance(safe_payload, dict):
