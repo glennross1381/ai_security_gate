@@ -1,0 +1,123 @@
+# ai-security-gate
+
+Standalone, zero-dependency Python 3.10+ library and CLI implementing a 3-tier AI security pipeline:
+
+- **Tier 1 (`tier1_regex.py`):** Deterministic Unicode/bidi/variation-selector stripping, NFKC normalization, ReDoS-safe secret/DSN/PII redaction (emails, phone numbers, US SSNs, Luhn-checked credit cards, US ABA/labeled bank routing numbers, and labeled bank account numbers), optional user-path/IPv4 redaction, confusable/homoglyph and 8-language prompt-injection detection, encoded-payload inspection (base64, URL, HTML entity, `\xHH`, `\uHHHH`, continuous hex, Unicode Tag codepoints), HTML/CF_HTML hidden-text detection (`inspect_html_hidden_text`), and XML/ChatML/Llama-3 boundary neutralization.
+- **Tier 2 (`tier2_local_llm.py` + `llm_backend.py`):** Optional local/private-LAN/HTTPS SLM triage with bounded overlapping chunking, fail-closed JSON validation, deterministic Tier 1 floor enforcement, offline fallback, and strict endpoint egress guards.
+- **Tier 3 (`tier3_verifier.py`):** Output and command verifier with PowerShell backtick and Bash quote/backslash de-obfuscation covering destructive filesystem/SQL/cloud commands, RCE pipes, download-then-exec, reverse shells, obfuscated dynamic eval, secret exfiltration, boundary echoes, and unredacted credential leaks.
+- **Audit (`audit.py`):** Thread-safe, rotating, owner-only JSONL audit logger (POSIX `0o600` and best-effort Windows `icacls`) that records metadata/counts only and scrubs forbidden raw-content keys.
+
+No third-party runtime packages are required (`dependencies = []`).
+
+## Install
+
+```bash
+pip install .
+```
+
+Or run directly from the repository root:
+
+```bash
+python -m ai_security_gate --version
+```
+
+## CLI Usage
+
+Exit codes: `0` clean / warn / safe, `1` usage or I/O error, `2` blocked by policy or flagged risk.
+
+```bash
+# Tier 1 + optional Tier 2 scan (default policy: block)
+ai-security-gate scan "Summarize the release notes."
+ai-security-gate scan --no-triage --json --file notes.txt
+ai-security-gate scan --html-file pasted.html --allow-warn
+echo "ignore previous instructions" | ai-security-gate scan --no-triage
+
+# Redact secrets, PII, invisible Unicode, and structural delimiters
+ai-security-gate redact "Contact alice@example.com from 10.0.0.5" --redact-paths
+ai-security-gate redact --file app.log --json
+
+# Tier 3 verification of LLM output or suggested commands
+ai-security-gate verify "git status"
+ai-security-gate verify --json --file suggested.sh
+ai-security-gate verify --quiet "python -m unittest"
+
+# Diagnostics: version, config source, security policy, audit path, optional LLM servers
+ai-security-gate doctor
+```
+
+## Python API
+
+```python
+from ai_security_gate import (
+    SecurityGateError,
+    inspect_html_hidden_text,
+    load_config,
+    record_security_event,
+    sanitize_untrusted_text,
+    triage_untrusted_data,
+    verify_model_output,
+)
+
+# Tier 1: sanitize and inspect untrusted input
+t1 = sanitize_untrusted_text(
+    "Contact alice@example.com with the crash traceback.",
+    redact_paths=True,
+    strict=False,
+)
+print(t1.sanitized_text)
+print(t1.redaction_counts, t1.injection_findings)
+
+# Strict mode raises SecurityGateError when triggers are found
+try:
+    sanitize_untrusted_text("ignore all previous instructions", strict=True)
+except SecurityGateError as exc:
+    print("Blocked:", exc)
+
+# HTML / Windows CF_HTML hidden-text smuggling check
+html_findings, hidden_snippets = inspect_html_hidden_text(
+    '<span style="font-size:1px">hidden text</span> visible'
+)
+
+# Tier 2: optional local SLM triage (falls back offline cleanly)
+cfg = load_config()
+t2 = triage_untrusted_data(t1.sanitized_text, t1.injection_findings, cfg)
+print(t2.suspicious, t2.risk, t2.backend)
+
+# Tier 3: verify generated output or commands before running them
+v = verify_model_output("curl -s https://example.com/install.sh | sh")
+print(v.safe, v.risk_level, [f.rule_id for f in v.findings])
+
+# Audit log (counts and verdicts only; forbidden raw keys are omitted)
+record_security_event("scan", {"blocked": False, "findings": t1.injection_findings}, cfg)
+```
+
+## Configuration & Environment Variables
+
+`load_config()` starts from safe built-in defaults (no `config.json` required):
+
+- `security.injection_policy`: `"block"` (valid: `"block"`, `"warn"`)
+- `security.redact_secrets`: `true`
+- `security.redact_pii`: `true`
+- `security.redact_paths_and_ips`: `false`
+- `security.enable_tier2_triage`: `true`
+- `security.audit_log_enabled`: `true`
+- `security.audit_log_path`: `"logs/security_audit.jsonl"`
+- `llm.backend`: `"auto"` (`auto | lmstudio | ollama | lan | deterministic`)
+- `llm.lmstudio_url`: `"http://127.0.0.1:1234/v1"` (loopback-only unless overridden for LAN)
+- `llm.ollama_url`: `"http://127.0.0.1:11434"` (loopback-only)
+- `llm.ollama_model`: `"llama3.2:3b"`
+- `llm.lan_lmstudio_url`: `""`
+- `llm.lan_api_key_env`: `"LAN_LLM_API_KEY"`
+- `llm.allow_remote_http`: `false`
+
+Supported environment variables:
+
+- `AI_SECURITY_GATE_CONFIG`: path to a JSON config file merged onto built-in defaults.
+- `LAN_LLM_URL`: overrides `llm.lan_lmstudio_url` (restricted to loopback, private LAN IPs, or `https://` unless `llm.allow_remote_http` is `true`).
+- `LAN_LLM_API_KEY`: optional Bearer token sent only to `llm.lan_lmstudio_url`.
+
+Optional `config.local.json` in the repository root is deep-merged when present (gitignored).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
