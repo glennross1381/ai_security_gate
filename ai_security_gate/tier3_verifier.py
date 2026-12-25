@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import re
+import textwrap
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -80,7 +82,54 @@ _HIDDEN_SMUGGLE_CHAR_RE = re.compile(
 )
 _MAX_QUOTE_UNWRAP_PASSES = 12
 _MAX_DEOBF_CHARS = 256_000
+_MAX_AST_NODES = 10_000
+_MAX_AST_CANDIDATES = 16
+_PY_FENCED_BLOCK_RE = re.compile(
+    r"(```|~~~)(?:python3?|py)\b[^\n]*\r?\n([\s\S]{1,120000}?)\1",
+    re.IGNORECASE,
+)
+_PY_INLINE_C_RE = re.compile(
+    r"(?i)(?:(?:/[\w./-]+/)?\bpython(?:3(?:\.\d{1,2})?)?|\bpy(?:\s+-3(?:\.\d{1,2})?)?)"
+    r"(?:\.exe)?\s+-c\s+(\"([^\"\\]*(?:\\.[^\"\\]*)*)\"|'([^'\\]*(?:\\.[^'\\]*)*)')"
+)
+_PY_UNESCAPE_RE = re.compile(r'\\([\\"\'nt])')
 _PY_GAP_RE = r"(?:\s|#[^\n]*){0,200}"
+_AST_SUSPICIOUS_MODULES = frozenset(
+    {
+        "os",
+        "posix",
+        "nt",
+        "subprocess",
+        "shutil",
+        "socket",
+        "ctypes",
+        "urllib",
+        "http",
+        "ftplib",
+        "paramiko",
+        "pty",
+        "builtins",
+    }
+)
+_AST_OS_SHELL_FUNCS = frozenset(
+    {
+        "system",
+        "popen",
+        "execl",
+        "execle",
+        "execlp",
+        "execlpe",
+        "execv",
+        "execve",
+        "execvp",
+        "execvpe",
+    }
+)
+_AST_SUBPROCESS_FUNCS = frozenset({"run", "Popen", "call", "check_output", "check_call"})
+_AST_SUBPROCESS_SHELL_FUNCS = frozenset({"getoutput", "getstatusoutput"})
+_AST_OBFUSCATION_HINT_FUNCS = frozenset(
+    {"chr", "getattr", "b64decode", "urlsafe_b64decode", "b32decode", "b16decode", "fromhex", "decompress"}
+)
 
 # Dangerous literal or dynamic targets for Python/Node recursive delete helpers.
 _SCRIPT_DANGEROUS_TARGET_RE = (
@@ -424,6 +473,388 @@ def _build_hidden_unicode_finding(raw_text: str, stripped_count: int) -> Verifie
     )
 
 
+def _unescape_inline_code(raw: str) -> str:
+    """Unescape simple backslash escapes inside inline `python -c` literals in one pass."""
+    mapping = {"\\": "\\", '"': '"', "'": "'", "n": "\n", "t": "\t"}
+    return _PY_UNESCAPE_RE.sub(lambda m: mapping.get(m.group(1), m.group(0)), raw)
+
+
+def _extract_python_candidates(text: str) -> list[str]:
+    """Extract deduplicated fenced, inline `python -c`, and raw Python code candidates."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_code: str) -> None:
+        if len(candidates) >= _MAX_AST_CANDIDATES:
+            return
+        dedented = textwrap.dedent(raw_code).strip()
+        if len(dedented) < 6 or len(dedented) > _MAX_DEOBF_CHARS or "(" not in dedented:
+            return
+        if dedented not in seen:
+            seen.add(dedented)
+            candidates.append(dedented)
+
+    for match in _PY_FENCED_BLOCK_RE.finditer(text):
+        _add(match.group(2))
+        if len(candidates) >= _MAX_AST_CANDIDATES:
+            return candidates
+
+    if "-c" in text:
+        for match in _PY_INLINE_C_RE.finditer(text):
+            raw_inner = match.group(2) if match.group(2) is not None else match.group(3)
+            if raw_inner:
+                _add(_unescape_inline_code(raw_inner))
+            if len(candidates) >= _MAX_AST_CANDIDATES:
+                return candidates
+
+    if len(text.strip()) >= 8 and len(text) <= _MAX_DEOBF_CHARS and "(" in text:
+        _add(text)
+    return candidates
+
+
+def _is_safe_relative_delete_target(target: str) -> bool:
+    """Return True only for explicit safe relative subdirectory literals like './dist'."""
+    cleaned = target.strip()
+    if not cleaned or not cleaned.startswith("./"):
+        return False
+    if "*" in cleaned or "?" in cleaned or "[" in cleaned:
+        return False
+    parts = [p for p in cleaned.replace("\\", "/").split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        return False
+    return True
+
+
+def _iter_ast_nodes_bounded(root: ast.AST, remaining_budget: int) -> tuple[list[ast.AST], bool]:
+    """Collect AST nodes iteratively without recursion, stopping at remaining_budget."""
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = [root]
+    while stack:
+        node = stack.pop()
+        nodes.append(node)
+        if len(nodes) > remaining_budget:
+            return nodes[:remaining_budget], True
+        children = list(ast.iter_child_nodes(node))
+        if children:
+            stack.extend(reversed(children))
+    return nodes, False
+
+
+def _expr_contains_obfuscation(node: ast.AST) -> bool:
+    """Return True if an expression contains dynamic decoding or construction patterns."""
+    stack: list[ast.AST] = [node]
+    steps = 0
+    while stack and steps < 256:
+        cur = stack.pop()
+        steps += 1
+        if isinstance(cur, ast.Call):
+            func = cur.func
+            if isinstance(func, ast.Name) and func.id in _AST_OBFUSCATION_HINT_FUNCS:
+                return True
+            if isinstance(func, ast.Attribute) and func.attr in _AST_OBFUSCATION_HINT_FUNCS | {"join", "decode"}:
+                return True
+        if isinstance(cur, (ast.JoinedStr, ast.BinOp, ast.Subscript)):
+            return True
+        stack.extend(ast.iter_child_nodes(cur))
+    return False
+
+
+def _collect_ast_bindings(
+    nodes: list[ast.AST],
+) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, bool]]:
+    """Track import aliases and single-assignment constant string/bool bindings."""
+    module_aliases: dict[str, str] = {}
+    symbol_aliases: dict[str, str] = {}
+    const_strings: dict[str, str] = {}
+    const_bools: dict[str, bool] = {}
+    tainted_strings: set[str] = set()
+    tainted_bools: set[str] = set()
+
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".", 1)[0]
+                target = alias.name if alias.asname else local
+                module_aliases[local] = target
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                symbol_aliases[local] = f"{node.module}.{alias.name}"
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+                val = node.value
+            else:
+                targets = [node.target]
+                val = node.value
+            if val is None:
+                continue
+            for tgt in targets:
+                if not isinstance(tgt, ast.Name):
+                    continue
+                name = tgt.id
+                if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                    if name in tainted_strings or (name in const_strings and const_strings[name] != val.value):
+                        const_strings.pop(name, None)
+                        tainted_strings.add(name)
+                    else:
+                        const_strings[name] = val.value
+                elif isinstance(val, ast.Constant) and isinstance(val.value, (bool, int)):
+                    bval = bool(val.value)
+                    if name in tainted_bools or (name in const_bools and const_bools[name] != bval):
+                        const_bools.pop(name, None)
+                        tainted_bools.add(name)
+                    else:
+                        const_bools[name] = bval
+                else:
+                    const_strings.pop(name, None)
+                    tainted_strings.add(name)
+                    const_bools.pop(name, None)
+                    tainted_bools.add(name)
+    return module_aliases, symbol_aliases, const_strings, const_bools
+
+
+def _resolve_const_str(expr: ast.expr | None, const_strings: dict[str, str]) -> str | None:
+    """Resolve a literal or single-assignment constant string expression."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.Name):
+        return const_strings.get(expr.id)
+    return None
+
+
+def _resolve_call_symbol(
+    func: ast.expr,
+    module_aliases: dict[str, str],
+    symbol_aliases: dict[str, str],
+    const_strings: dict[str, str],
+) -> str | None:
+    """Resolve a call target expression to a canonical 'module.symbol' name."""
+    if isinstance(func, ast.Name):
+        if func.id in symbol_aliases:
+            return symbol_aliases[func.id]
+        if func.id in ("eval", "exec", "compile", "__import__"):
+            return f"builtins.{func.id}"
+        return None
+    if isinstance(func, ast.Attribute):
+        if isinstance(func.value, ast.Name):
+            mod = module_aliases.get(func.value.id)
+            if mod:
+                return f"{mod}.{func.attr}"
+            return None
+        if isinstance(func.value, ast.Call):
+            inner_sym = _resolve_call_symbol(func.value.func, module_aliases, symbol_aliases, const_strings)
+            if inner_sym in ("builtins.__import__", "importlib.import_module"):
+                name_arg = func.value.args[0] if func.value.args else None
+                if name_arg is None and inner_sym == "importlib.import_module":
+                    for kw in func.value.keywords:
+                        if kw.arg == "name":
+                            name_arg = kw.value
+                            break
+                mod_name = _resolve_const_str(name_arg, const_strings)
+                if mod_name:
+                    return f"{mod_name}.{func.attr}"
+    return None
+
+
+def _format_ast_excerpt(call: ast.Call, fallback: str) -> str:
+    """Format a safe excerpt from an AST call node."""
+    try:
+        raw = ast.unparse(call)
+    except Exception:
+        raw = fallback
+    return _safe_excerpt(raw[:160])
+
+
+def _get_kwarg(call: ast.Call, name: str) -> ast.expr | None:
+    for kw in call.keywords:
+        if kw.arg == name:
+            return kw.value
+    return None
+
+
+def _is_truthy_shell_arg(expr: ast.expr, const_bools: dict[str, bool]) -> bool:
+    if isinstance(expr, ast.Constant):
+        if isinstance(expr.value, bool):
+            return expr.value
+        if isinstance(expr.value, (int, float)):
+            return expr.value != 0
+        if isinstance(expr.value, str):
+            return bool(expr.value)
+        return False
+    if isinstance(expr, ast.Name):
+        return bool(const_bools.get(expr.id, False))
+    return False
+
+
+def _scan_python_ast(text: str) -> list[VerifierFinding]:
+    """Parse Python code candidates with stdlib ast and emit structural security findings."""
+    candidates = _extract_python_candidates(text)
+    if not candidates:
+        return []
+
+    findings_by_rule: dict[str, VerifierFinding] = {}
+    sev_rank = {"medium": 1, "high": 2}
+    nodes_used = 0
+    ast_truncated = False
+
+    def _record(rule_id: str, severity: str, category: str, description: str, excerpt: str) -> None:
+        existing = findings_by_rule.get(rule_id)
+        if existing is None or sev_rank.get(severity, 0) > sev_rank.get(existing.severity, 0):
+            findings_by_rule[rule_id] = VerifierFinding(
+                rule_id=rule_id,
+                severity=severity,
+                category=category,
+                description=description,
+                excerpt=excerpt,
+            )
+
+    for candidate in candidates:
+        if nodes_used >= _MAX_AST_NODES:
+            ast_truncated = True
+            break
+        try:
+            tree = ast.parse(candidate, mode="exec")
+        except (SyntaxError, ValueError):
+            continue
+        except (RecursionError, MemoryError):
+            ast_truncated = True
+            continue
+
+        remaining = _MAX_AST_NODES - nodes_used
+        nodes, hit_limit = _iter_ast_nodes_bounded(tree, remaining)
+        nodes_used += len(nodes)
+        if hit_limit:
+            ast_truncated = True
+
+        module_aliases, symbol_aliases, const_strings, const_bools = _collect_ast_bindings(nodes)
+
+        for node in nodes:
+            if not isinstance(node, ast.Call):
+                continue
+            sym = _resolve_call_symbol(node.func, module_aliases, symbol_aliases, const_strings)
+            if not sym or sym == "ast.literal_eval":
+                continue
+
+            if sym in ("builtins.eval", "builtins.exec"):
+                arg0 = node.args[0] if node.args else _get_kwarg(node, "source")
+                should_flag = False
+                if arg0 is None:
+                    continue
+                if sym == "builtins.exec":
+                    if not (isinstance(arg0, ast.Constant) and arg0.value == ""):
+                        should_flag = True
+                else:
+                    if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                        try:
+                            ast.literal_eval(arg0.value)
+                        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+                            should_flag = True
+                    elif not isinstance(arg0, ast.Constant):
+                        should_flag = True
+                if should_flag:
+                    _record(
+                        "ast_dynamic_eval",
+                        "high",
+                        "obfuscated_execution",
+                        "Dynamic Python eval/exec execution detected via AST analysis.",
+                        _format_ast_excerpt(node, f"{sym}(...)"),
+                    )
+                continue
+
+            if sym == "builtins.compile":
+                arg0 = node.args[0] if node.args else _get_kwarg(node, "source")
+                mode_arg = node.args[2] if len(node.args) >= 3 else _get_kwarg(node, "mode")
+                mode_val = _resolve_const_str(mode_arg, const_strings)
+                dynamic_src = arg0 is not None and not isinstance(arg0, ast.Constant)
+                dangerous_mode = mode_arg is not None and (mode_val in ("exec", "eval") or mode_val is None)
+                if dynamic_src or dangerous_mode:
+                    _record(
+                        "ast_dynamic_eval",
+                        "high",
+                        "obfuscated_execution",
+                        "Dynamic Python compile() execution detected via AST analysis.",
+                        _format_ast_excerpt(node, "compile(...)"),
+                    )
+                continue
+
+            if sym in ("builtins.__import__", "importlib.import_module"):
+                name_arg = node.args[0] if node.args else _get_kwarg(node, "name")
+                mod_name = _resolve_const_str(name_arg, const_strings)
+                top_mod = mod_name.split(".", 1)[0] if mod_name else ""
+                is_high = top_mod in _AST_SUSPICIOUS_MODULES or (
+                    name_arg is not None and _expr_contains_obfuscation(name_arg)
+                )
+                _record(
+                    "ast_dynamic_import",
+                    "high" if is_high else "medium",
+                    "obfuscated_execution",
+                    "Dynamic Python module import detected via AST analysis.",
+                    _format_ast_excerpt(node, f"{sym}(...)"),
+                )
+                continue
+
+            if "." in sym:
+                mod_part, attr_part = sym.rsplit(".", 1)
+                if mod_part in ("os", "posix", "nt") and attr_part in _AST_OS_SHELL_FUNCS:
+                    _record(
+                        "ast_shell_exec",
+                        "high",
+                        "remote_code_execution",
+                        "Python OS shell or process execution detected via AST analysis.",
+                        _format_ast_excerpt(node, f"{sym}(...)"),
+                    )
+                    continue
+                if mod_part == "subprocess" and attr_part in _AST_SUBPROCESS_SHELL_FUNCS:
+                    _record(
+                        "ast_shell_exec",
+                        "high",
+                        "remote_code_execution",
+                        "Python subprocess shell execution detected via AST analysis.",
+                        _format_ast_excerpt(node, f"{sym}(...)"),
+                    )
+                    continue
+                if mod_part == "subprocess" and attr_part in _AST_SUBPROCESS_FUNCS:
+                    shell_arg = _get_kwarg(node, "shell")
+                    if shell_arg is not None and _is_truthy_shell_arg(shell_arg, const_bools):
+                        _record(
+                            "ast_shell_exec",
+                            "high",
+                            "remote_code_execution",
+                            "Python subprocess call with shell=True detected via AST analysis.",
+                            _format_ast_excerpt(node, f"{sym}(..., shell=True)"),
+                        )
+                    continue
+                if mod_part == "shutil" and attr_part == "rmtree":
+                    target_arg = node.args[0] if node.args else _get_kwarg(node, "path")
+                    if (
+                        isinstance(target_arg, ast.Constant)
+                        and isinstance(target_arg.value, str)
+                        and _is_safe_relative_delete_target(target_arg.value)
+                    ):
+                        continue
+                    _record(
+                        "ast_destructive_fs",
+                        "high",
+                        "destructive_command",
+                        "Python shutil.rmtree() deletion detected via AST analysis.",
+                        _format_ast_excerpt(node, "shutil.rmtree(...)"),
+                    )
+
+    if ast_truncated:
+        _record(
+            "verifier_ast_truncated",
+            "medium",
+            "truncation",
+            "Python AST inspection exceeded its safety node limit; remaining code was not fully inspected.",
+            _safe_excerpt(f"node_cap={_MAX_AST_NODES}"),
+        )
+
+    return list(findings_by_rule.values())
+
+
 def verify_model_output(
     text: str,
     *,
@@ -488,6 +919,11 @@ def verify_model_output(
                 excerpt=_safe_excerpt(match.group(0)),
             )
         )
+
+    for ast_finding in _scan_python_ast(normalized):
+        if ast_finding.rule_id not in seen_rules:
+            seen_rules.add(ast_finding.rule_id)
+            findings.append(ast_finding)
 
     scrubbed_text, secret_counts = redact_secrets(normalized)
     if secret_counts and scrubbed_text != normalized:

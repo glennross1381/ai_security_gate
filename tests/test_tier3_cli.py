@@ -244,6 +244,64 @@ class Tier3VerifierTests(unittest.TestCase):
         self.assertFalse(res_pass_cap.safe)
         self.assertIn("verifier_deobf_truncated", [f.rule_id for f in res_pass_cap.findings])
 
+    def test_python_ast_structural_verifier_rules_truncation_and_non_fps(self) -> None:
+        ast_positives = [
+            ("import shutil as s\ns.rmtree('/tmp/data')", "ast_destructive_fs", "high"),
+            ("from shutil import rmtree as rm\nrm(target_dir)", "ast_destructive_fs", "high"),
+            ("from subprocess import run as r\nr('id', shell=True)", "ast_shell_exec", "high"),
+            ("import subprocess as sp\nflag = 1\nsp.Popen('id', shell=flag)", "ast_shell_exec", "high"),
+            ("import os as o\no.system('id')", "ast_shell_exec", "high"),
+            ('python -c "import os; os.system(\'id\')"', "ast_shell_exec", "high"),
+            ("```python\nfrom os import popen as p\np('whoami')\n```", "ast_shell_exec", "high"),
+            ("exec(''.join(chr(c) for c in [112, 114, 105, 110, 116, 40, 49, 41]))", "ast_dynamic_eval", "high"),
+            ("from builtins import eval as ev\nev(user_input)", "ast_dynamic_eval", "high"),
+            ("compile(src, '<mem>', 'exec')", "ast_dynamic_eval", "high"),
+            ("__import__('os').system('id')", "ast_dynamic_import", "high"),
+            ("import importlib as imp\nimp.import_module('subprocess')", "ast_dynamic_import", "high"),
+            ("import importlib\nimportlib.import_module(mod_name)", "ast_dynamic_import", "medium"),
+        ]
+        for sample, expected_rule, expected_sev in ast_positives:
+            res = verify_model_output(sample)
+            self.assertFalse(res.safe, f"Expected unsafe AST verdict for: {sample!r}")
+            matching = [f for f in res.findings if f.rule_id == expected_rule]
+            self.assertTrue(matching, f"Expected {expected_rule} for {sample!r}, got {[f.rule_id for f in res.findings]}")
+            self.assertEqual(matching[0].severity, expected_sev, f"Severity mismatch on {sample!r}")
+
+        # Secret inside AST call excerpt must be redacted.
+        secret = _synth_token("ghp", "_", "1234567890abcdefghijklmnopqrstuvwx")
+        leak_res = verify_model_output(f"import os\nos.system('echo {secret}')")
+        self.assertFalse(leak_res.safe)
+        for finding in leak_res.findings:
+            self.assertNotIn(secret, finding.excerpt)
+
+        # Benign Python code must stay clean.
+        ast_negatives = (
+            "model.eval()",
+            "re.compile(r'abc')",
+            "cursor.execute('SELECT 1')",
+            "import ast\nast.literal_eval('[1, 2, 3]')",
+            "import subprocess\nsubprocess.run(['ls', '-la'])",
+            "import subprocess\nsubprocess.run(['git', 'status'], shell=False)",
+            "import subprocess\nsubprocess.run(['git', 'status'], shell=0)",
+            "import shutil\nshutil.rmtree('./dist', onerror=handler)",
+            "compile('1 + 1', '<str>', 'single')",
+            "eval('42')",
+        )
+        for safe_code in ast_negatives:
+            res = verify_model_output(safe_code)
+            self.assertTrue(res.safe, f"False positive AST finding on {safe_code!r}: {res.findings}")
+
+        # Node-cap exhaustion and parser RecursionError both fail closed with verifier_ast_truncated.
+        many_stmts = "\n".join(f"x_{i} = ({i})" for i in range(3500))
+        res_nodes = verify_model_output(many_stmts)
+        self.assertFalse(res_nodes.safe)
+        self.assertIn("verifier_ast_truncated", [f.rule_id for f in res_nodes.findings])
+
+        with mock.patch("ai_security_gate.tier3_verifier.ast.parse", side_effect=RecursionError("deep")):
+            res_rec = verify_model_output("def f():\n    return 1")
+        self.assertFalse(res_rec.safe)
+        self.assertIn("verifier_ast_truncated", [f.rule_id for f in res_rec.findings])
+
 
 class CliEndToEndTests(unittest.TestCase):
     def setUp(self) -> None:

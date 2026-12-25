@@ -22,9 +22,9 @@ Think of `ai-security-gate` as a lightweight safety checkpoint that sits between
 
 Standalone, zero-dependency Python 3.10+ library and CLI implementing a 3-tier AI security pipeline:
 
-- **Tier 1 (`tier1/` package + `tier1_regex.py` facade):** Split into focused submodules (`normalization.py`, `redaction.py`, `html_smuggling.py`, `injections.py`) with `tier1_regex.py` re-exporting all symbols. Performs deterministic Unicode/bidi/variation-selector stripping, NFKC normalization, ReDoS-safe secret/DSN/PII redaction (emails, phone numbers, US SSNs, Luhn-checked credit cards, US ABA/labeled bank routing numbers, and labeled bank account numbers), optional user-path/IPv4 redaction, confusable/homoglyph and 8-language prompt-injection detection, bounded iterative nested-encoding inspection (depth up to 3 across base64, URL, HTML entity, `\xHH`, `\uHHHH`, and continuous hex, plus Unicode Tag codepoints), HTML/CF_HTML hidden-text detection (`inspect_html_hidden_text`, failing closed with `html_inspection_truncated` above 256 KB), XML/ChatML/Llama-3 boundary neutralization, and shared `MAX_INPUT_BYTES` (2 MiB, configurable via `max_input_bytes=...`) enforcement in `sanitize_untrusted_text()`.
+- **Tier 1 (`tier1/` package + `tier1_regex.py` facade):** Split into focused submodules (`normalization.py`, `redaction.py`, `html_smuggling.py`, `injections.py`) with `tier1_regex.py` re-exporting all symbols. Performs deterministic Unicode/bidi/variation-selector stripping, NFKC normalization, ReDoS-safe secret/DSN/PII redaction (including scoped Shannon entropy detection `high_entropy_secret` for custom secret-like key names, emails, phone numbers, US SSNs, Luhn-checked credit cards, US ABA/labeled bank routing numbers, and labeled bank account numbers), optional user-path/IPv4 redaction, confusable/homoglyph and 8-language prompt-injection detection, bounded iterative nested-encoding inspection (depth up to 3 across base64, URL, HTML entity, `\xHH`, `\uHHHH`, and continuous hex, plus Unicode Tag codepoints), HTML/CF_HTML hidden-text detection (`inspect_html_hidden_text`, failing closed with `html_inspection_truncated` above 256 KB), XML/ChatML/Llama-3 boundary neutralization, and shared `MAX_INPUT_BYTES` (2 MiB, configurable via `max_input_bytes=...`) enforcement in `sanitize_untrusted_text()`.
 - **Tier 2 (`tier2_local_llm.py` + `llm_backend.py`):** Optional local/private-LAN/HTTPS SLM triage with bounded overlapping chunking, middle-chunk truncation/partial-failure/conflict fail-closed handling, deterministic Tier 1 floor enforcement across all paths, offline fallback, and SSRF-hardened endpoint egress guards (cloud IMDS denied across all scopes, no HTTP redirects, no proxy on pinned requests, single-resolution DNS validation unwrapping IPv4-mapped IPv6, pinned-IP connections preserving `Host` and TLS SNI/cert verification, Bearer tokens withheld on non-loopback plaintext HTTP unless `llm.allow_plaintext_lan_auth` is `true`).
-- **Tier 3 (`tier3_verifier.py`):** Output and command verifier enforcing `MAX_INPUT_BYTES` (2 MiB, configurable via `max_input_bytes=...`), flagging hidden Unicode/bidi/tag smuggling with safe redacted labels and failing closed with `verifier_deobf_truncated` when de-obfuscation hits its 256 KB or 12-pass cap, plus line-continuation, PowerShell backtick, `${IFS}`, `cmd.exe` caret (`^`), and Bash quote/backslash de-obfuscation covering destructive filesystem (`rm`, `shutil.rmtree(path=...)`, `find ... -delete`/`-exec rm -r`), SQL (`DROP`, `TRUNCATE` with or without `TABLE`, unqualified `DELETE`), and cloud commands, RCE pipes, download-then-exec, reverse shells, obfuscated dynamic eval, secret exfiltration, boundary echoes, and unredacted credential leaks.
+- **Tier 3 (`tier3_verifier.py`):** Output and command verifier enforcing `MAX_INPUT_BYTES` (2 MiB, configurable via `max_input_bytes=...`), flagging hidden Unicode/bidi/tag smuggling with safe redacted labels and failing closed with `verifier_deobf_truncated` when de-obfuscation hits its 256 KB or 12-pass cap, pure-stdlib Python `ast` structural checks (`ast_dynamic_eval`, `ast_dynamic_import`, `ast_shell_exec`, `ast_destructive_fs`, and fail-closed `verifier_ast_truncated` over fenced blocks, inline `python -c` snippets, and Python inputs while allowing `model.eval()`, `re.compile()`, `ast.literal_eval()`, and `shell=False`), plus line-continuation, PowerShell backtick, `${IFS}`, `cmd.exe` caret (`^`), and Bash quote/backslash de-obfuscation covering destructive filesystem (`rm`, `shutil.rmtree(path=...)`, `find ... -delete`/`-exec rm -r`), SQL (`DROP`, `TRUNCATE` with or without `TABLE`, unqualified `DELETE`), and cloud commands, RCE pipes, download-then-exec, reverse shells, obfuscated dynamic eval, secret exfiltration, boundary echoes, and unredacted credential leaks.
 - **Audit (`audit.py`):** Thread-safe and cross-process-locked (sidecar `<log>.lock` via `fcntl.flock` on POSIX and `msvcrt.locking` on Windows), rotating, owner-only JSONL audit logger (atomic POSIX `O_NOFOLLOW` + `fchmod 0o600`, best-effort Windows `icacls`) defaulting to the OS user-data directory (requiring absolute `LOCALAPPDATA` / `XDG_STATE_HOME`) that records metadata/counts only, scrubs forbidden raw-content keys, warns once per error type on write failures, and warns on stderr if any resolved path is inside a Git repository.
 
 No third-party runtime packages are required (`dependencies = []`).
@@ -140,6 +140,32 @@ Supported environment variables:
 - `LAN_LLM_API_KEY`: optional Bearer token sent only to `llm.lan_lmstudio_url`.
 
 Optional `config.local.json` in the repository root is deep-merged only during default config discovery (skipped when `AI_SECURITY_GATE_CONFIG` is explicitly set). Blank, missing, or malformed `AI_SECURITY_GATE_CONFIG`, malformed `config.json`, or malformed `config.local.json` raise `ValueError` (failing closed with CLI exit code `1` on stderr). `llm.lan_api_key_env` is allowlisted to non-sensitive key/token env var names. `doctor` scrubs any `user:pass@` userinfo from displayed URLs.
+
+## Evaluation Benchmark
+
+Run the pure-stdlib evaluation harness against the synthetic 167-case corpus (`eval/corpus.json`):
+
+```bash
+python eval/benchmark.py
+python eval/benchmark.py --json
+```
+
+Latest measured run:
+
+| Track | Cases | TP | FP | TN | FN | Precision | Recall | F1 | FPR | Avg ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tier1_injection` | 75 | 45 | 0 | 30 | 0 | 1.0000 | 1.0000 | 1.0000 | 0.0000 | 0.129 |
+| `tier1_redaction` | 42 | 26 | 0 | 16 | 0 | 1.0000 | 1.0000 | 1.0000 | 0.0000 | 0.087 |
+| `tier3_verifier` | 50 | 30 | 0 | 20 | 0 | 1.0000 | 1.0000 | 1.0000 | 0.0000 | 0.152 |
+| `overall` | 167 | 101 | 0 | 66 | 0 | 1.0000 | 1.0000 | 1.0000 | 0.0000 | 0.125 |
+
+Note: `eval/corpus.json` is a curated synthetic regression harness for deterministic rule verification, not a guarantee of 100% detection against novel semantic jailbreaks, unseen obfuscations, or custom credential formats.
+
+To run the opt-in live Tier 2 SLM smoke test against a running LM Studio, Ollama, or configured LAN server:
+
+```bash
+RUN_LIVE_SLM_TESTS=1 python -m unittest tests.test_tier2_live -v
+```
 
 ## Shared-Service Deployment Note
 

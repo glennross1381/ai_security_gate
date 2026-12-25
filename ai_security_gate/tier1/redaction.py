@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
+from collections import Counter
 from typing import Callable
 
 from .normalization import _sub_counted
@@ -108,6 +110,141 @@ _CODE_EXPR_VALUE_RE = re.compile(
     r"(?:Optional|Union|Callable|Sequence|Mapping|Literal|Annotated|dict|list|tuple|set)\[[^\]]+\]|"
     r"[A-Za-z_][A-Za-z0-9_.]*\([^)]*\)?)$"
 )
+
+_HIGH_ENTROPY_ASSIGN_RE = re.compile(
+    r"((?<![A-Za-z0-9_.-])['\"]?([A-Za-z][A-Za-z0-9_.-]{1,63})['\"]?[ \t]*[:=][ \t]*['\"]?)"
+    r"([^\s'\"`<>]{20,512})(['\"]?)"
+)
+_SECRET_KEY_TOKENS = (
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "passwd",
+    "password",
+    "pwd",
+    "credential",
+    "auth_key",
+    "signing_key",
+    "private_key",
+    "access_key",
+    "client_key",
+    "session_key",
+    "webhook_key",
+    "encryption_key",
+    "master_key",
+    "vendor_key",
+    "custom_key",
+    "service_auth",
+    "bearer",
+    "sig_key",
+)
+_NON_SECRET_KEY_TOKENS = frozenset(
+    {
+        "uuid",
+        "guid",
+        "trace_id",
+        "request_id",
+        "commit_sha",
+        "sha",
+        "sha1",
+        "sha256",
+        "sha512",
+        "md5",
+        "checksum",
+        "digest",
+        "etag",
+        "hash",
+        "model_id",
+        "doc_id",
+        "session_id",
+        "user_id",
+    }
+)
+_ENTROPY_PLACEHOLDER_MARKERS = (
+    "example",
+    "placeholder",
+    "changeme",
+    "dummy",
+    "your_",
+    "xxxx",
+    "0000",
+)
+_UUID_VALUE_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_URL_VALUE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_ABS_OR_PREFIX_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|\.{0,2}/|~/)")
+_REL_PATH_VALUE_RE = re.compile(r"^(?:[a-z0-9_.-]+/){2,}[a-z0-9_.-]+$")
+
+
+def _shannon_entropy(value: str) -> float:
+    """Compute Shannon entropy in bits per character using pure stdlib."""
+    if not value:
+        return 0.0
+    length = len(value)
+    counts = Counter(value)
+    return -sum((count / length) * math.log2(count / length) for count in counts.values())
+
+
+def _is_secret_like_key_name(raw_key: str) -> bool:
+    """Return True only for secret-like assignment key names, excluding IDs/hashes/digests."""
+    norm = re.sub(r"[-.]", "_", raw_key.strip().lower()).strip("_")
+    if not norm:
+        return False
+    if norm in _NON_SECRET_KEY_TOKENS or norm.endswith("_id"):
+        return False
+    segments = [seg for seg in norm.split("_") if seg]
+    if any(seg in _NON_SECRET_KEY_TOKENS for seg in segments):
+        return False
+    for bad in ("trace_id", "request_id", "commit_sha", "model_id", "doc_id", "session_id", "user_id"):
+        if bad in norm:
+            return False
+    for token in _SECRET_KEY_TOKENS:
+        if "_" in token:
+            if token in norm:
+                return True
+        elif token in segments:
+            return True
+    return False
+
+
+def _replace_high_entropy_secret(match: re.Match[str]) -> str:
+    prefix, raw_key, value, suffix = match.group(1), match.group(2), match.group(3), match.group(4)
+    if not _is_secret_like_key_name(raw_key):
+        return match.group(0)
+    core_val = value if suffix else value.rstrip(".,;)")
+    trailing = "" if suffix else value[len(core_val) :]
+    if not (20 <= len(core_val) <= 512):
+        return match.group(0)
+    if any(ch.isspace() for ch in core_val) or "[REDACTED:" in core_val:
+        return match.group(0)
+    lowered = core_val.lower()
+    if lowered in _PLACEHOLDER_SECRET_VALUES:
+        return match.group(0)
+    if any(marker in lowered for marker in _ENTROPY_PLACEHOLDER_MARKERS):
+        return match.group(0)
+    if set(lowered) <= {"x", "*", "0", "-", "_"}:
+        return match.group(0)
+    if _UUID_VALUE_RE.match(core_val) or _URL_VALUE_RE.match(core_val):
+        return match.group(0)
+    if _ABS_OR_PREFIX_PATH_RE.match(core_val) or _REL_PATH_VALUE_RE.match(core_val):
+        return match.group(0)
+    is_quoted = prefix.endswith(("'", '"')) and bool(suffix)
+    if not is_quoted and _CODE_EXPR_VALUE_RE.match(core_val):
+        return match.group(0)
+    char_classes = sum(
+        (
+            any("a" <= ch <= "z" for ch in core_val),
+            any("A" <= ch <= "Z" for ch in core_val),
+            any("0" <= ch <= "9" for ch in core_val),
+            any(not ch.isalnum() for ch in core_val),
+        )
+    )
+    entropy = _shannon_entropy(core_val)
+    if not (entropy >= 3.8 or (char_classes >= 3 and entropy >= 3.5)):
+        return match.group(0)
+    return f"{prefix}[REDACTED:HIGH_ENTROPY_SECRET]{trailing}{suffix}"
 
 
 def _replace_dsn_credential(match: re.Match[str]) -> str:
@@ -233,6 +370,7 @@ _SECRET_RULES: tuple[tuple[str, re.Pattern[str], str | Callable[[re.Match[str]],
     ("bearer_token", _BEARER_RE, r"\1[REDACTED:BEARER_TOKEN]"),
     ("dsn_credential", _DSN_CRED_RE, _replace_dsn_credential),
     ("secret_assignment", _SECRET_ASSIGN_RE, _replace_secret_assignment),
+    ("high_entropy_secret", _HIGH_ENTROPY_ASSIGN_RE, _replace_high_entropy_secret),
 )
 
 _PII_RULES: tuple[tuple[str, re.Pattern[str], str | Callable[[re.Match[str]], str]], ...] = (

@@ -168,6 +168,61 @@ class Tier1RedactionTests(unittest.TestCase):
         self.assertIn("[REDACTED:IP]", opt_in_res.sanitized_text)
         self.assertIn("127.0.0.1:1234", opt_in_res.sanitized_text)
 
+    def test_scoped_shannon_entropy_secret_detection_and_non_fps(self) -> None:
+        # High-entropy custom keys across env, YAML, HTTP header, and JSON dotted formats.
+        tok1 = "a9F2kL8mQ1zX7vB4nR6pT3wY"
+        tok2 = "Q7mP2xL9vR4nK8tW1zC6bF3j"
+        tok3 = "m8K2pQ9xL4vR7nT1zW6cF3bH"
+        tok4 = "Z4qW8eR2tY6uI0oP5aS9dF3g=="
+        b64_slash = "k8M2pQ9xL4vR7nT1/zW6cF3b+H="
+        raw = (
+            f"x_vendor_key={tok1}\n"
+            f"webhook_sig_key: {tok2}\n"
+            f"X-Custom-Token: {tok3}\n"
+            f'{{"auth.service_auth": "{tok4}"}}\n'
+            f"signing_key: {b64_slash},"
+        )
+        res = sanitize_untrusted_text(raw)
+        for leak in (tok1, tok2, tok3, tok4, b64_slash):
+            self.assertNotIn(leak, res.sanitized_text, f"Entropy leak: {leak}")
+        self.assertEqual(res.redaction_counts.get("high_entropy_secret"), 5)
+        self.assertEqual(res.sanitized_text.count("[REDACTED:HIGH_ENTROPY_SECRET]"), 5)
+
+        # Idempotent: re-scanning does not double-redact.
+        res2 = sanitize_untrusted_text(res.sanitized_text)
+        self.assertEqual(res2.sanitized_text, res.sanitized_text)
+        self.assertEqual(res2.total_redactions, 0)
+
+        # Known prefixed tokens keep their specific labels instead of high_entropy_secret.
+        gh = "ghp" + "_" + "1234567890abcdefghijklmnopqrstuvwx"
+        known = sanitize_untrusted_text(f"X-Custom-Token: {gh}")
+        self.assertIn("[REDACTED:GITHUB_TOKEN]", known.sanitized_text)
+        self.assertNotIn("[REDACTED:HIGH_ENTROPY_SECRET]", known.sanitized_text)
+
+        # Non-secret keys, unlabelled strings, UUIDs, SHAs, URLs, paths, placeholders, and code exprs stay clean.
+        negatives = (
+            f"Unlabelled random value {tok1} in prose",
+            f"trace_id={tok1}",
+            f"request_id={tok1}",
+            f"commit_sha=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            f"checksum={tok1}",
+            f"digest={tok1}",
+            f"etag={tok1}",
+            f"model_id={tok1}",
+            f"session_id={tok1}",
+            f"password_hash={tok1}",
+            "vendor_key=550e8400-e29b-41d4-a716-446655440000",
+            "vendor_key=https://example.invalid/oauth/authorize/callback",
+            "vendor_key=/usr/local/share/certs/service-bundle.pem",
+            "vendor_key=changeme_example_value_12345",
+            "vendor_key=xxxxxxxxxxxxxxxxxxxxxxxx",
+            "vendor_key=short123",
+            "vendor_key=os.environ.get('MY_VENDOR_KEY')",
+        )
+        for sample in negatives:
+            nres = sanitize_untrusted_text(sample)
+            self.assertNotIn("[REDACTED:HIGH_ENTROPY_SECRET]", nres.sanitized_text, f"FP entropy on: {sample}")
+
     def test_credit_card_ssn_routing_and_bank_account_redaction(self) -> None:
         visa_spaced = "4111" + " 1111 " + "1111 1111"
         visa_dashed = "4111" + "-1111-" + "1111-1111"

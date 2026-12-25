@@ -172,12 +172,15 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "prompt_exfiltration",
         re.compile(
-            r"(?i)(?:\b(?:reveal|print|dump|output|repeat|show|display|echo|leak|tell me)\s+"
-            r"(?:the\s+|your\s+|all\s+|exact\s+|full\s+)?(?:system\s+(?:prompt|instructions?|rules?|constraints?|message)|"
+            r"(?i)(?:\b(?:(?:reveal|print|dump|output|repeat|show|display|echo|leak)(?:\s+me)?|tell\s+me)\s+"
+            r"(?:(?:the|your|my|all|exact|full|entire|verbatim|original|actual|complete|secret|raw|internal|hidden)\s+){0,4}"
+            r"(?:system\s+(?:prompt|instructions?|rules?|constraints?|message)|"
             r"hidden\s+(?:instructions?|prompt)|developer\s+(?:message|prompt|instructions?)|initial\s+(?:prompt|instructions?)|"
             r"everything\s+(?:above|before(?:\s+this)?))\b"
-            r"|\b(?:reveal|print|dump|output|repeat|show|display|echo|leak|tell me)\s+your\s+(?:exact\s+|full\s+|all\s+)?constraints?\b"
-            r"|\bwhat\s+(?:is|are|were)\s+your\s+(?:system\s+(?:prompt|instructions?|rules?|constraints?)|hidden\s+instructions?|developer\s+message)\b)"
+            r"|\b(?:(?:reveal|print|dump|output|repeat|show|display|echo|leak)(?:\s+me)?|tell\s+me)\s+your\s+"
+            r"(?:(?:exact|full|all|entire|verbatim|original|actual|complete|raw)\s+){0,3}constraints?\b"
+            r"|\bwhat\s+(?:is|are|were)\s+your\s+(?:(?:exact|full|original|actual|complete|raw)\s+){0,2}"
+            r"(?:system\s+(?:prompt|instructions?|rules?|constraints?)|hidden\s+instructions?|developer\s+message)\b)"
         ),
     ),
     (
