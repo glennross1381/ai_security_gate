@@ -5,6 +5,7 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import stat
 import subprocess
 import sys
 import threading
@@ -17,6 +18,7 @@ from .tier1_regex import redact_pii_text, redact_secrets
 
 _AUDIT_LOCK = threading.Lock()
 _WARNED_GIT_AUDIT_PATHS: set[Path] = set()
+_WARNED_AUDIT_ERRORS: set[str] = set()
 _DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB
 _DEFAULT_BACKUP_COUNT = 3
 _MAX_STRING_LEN = 512
@@ -64,7 +66,7 @@ def default_audit_log_path() -> Path:
     """Return the default OS user-data path for the JSONL security audit log."""
     if os.name == "nt":
         local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-        if local_app_data:
+        if local_app_data and Path(local_app_data).is_absolute():
             return Path(local_app_data) / "ai_security_gate" / "security_audit.jsonl"
         return Path.home() / "AppData" / "Local" / "ai_security_gate" / "security_audit.jsonl"
     if sys.platform == "darwin":
@@ -107,9 +109,9 @@ def resolve_audit_log_path(cfg: dict[str, Any]) -> Path:
     return path
 
 
-def _warn_if_explicit_git_audit_path(raw_path: str, log_path: Path) -> None:
-    """Warn once on stderr when an explicitly configured audit path sits inside a Git repo."""
-    if not raw_path or not is_path_inside_git_repo(log_path):
+def _warn_if_git_audit_path(log_path: Path) -> None:
+    """Warn once on stderr whenever the resolved audit log path sits inside a Git repo."""
+    if not is_path_inside_git_repo(log_path):
         return
     try:
         key = log_path.resolve(strict=False)
@@ -120,7 +122,20 @@ def _warn_if_explicit_git_audit_path(raw_path: str, log_path: Path) -> None:
             return
         _WARNED_GIT_AUDIT_PATHS.add(key)
     print(
-        f"[audit] Warning: configured audit_log_path '{log_path}' is inside a Git working tree.",
+        f"[audit] Warning: audit_log_path '{log_path}' is inside a Git working tree.",
+        file=sys.stderr,
+    )
+
+
+def _warn_audit_error_once(exc: BaseException) -> None:
+    """Emit a one-time-per-error-type warning to stderr when audit logging fails."""
+    err_type = type(exc).__name__
+    with _AUDIT_LOCK:
+        if err_type in _WARNED_AUDIT_ERRORS:
+            return
+        _WARNED_AUDIT_ERRORS.add(err_type)
+    print(
+        f"[audit] Warning: failed to record security audit event ({err_type}): {_sanitize_string(str(exc))}",
         file=sys.stderr,
     )
 
@@ -173,9 +188,26 @@ def _resolve_windows_principal() -> str:
     return username
 
 
-def _restrict_file_permissions(path: Path) -> None:
-    """Apply best-effort owner-only permissions (POSIX 0o600 or Windows icacls)."""
+def _restrict_file_permissions(path: Path, *, fd: int | None = None) -> None:
+    """Apply best-effort owner-only permissions (POSIX fchmod 0o600 or Windows icacls)."""
     if os.name != "nt":
+        if fd is not None and hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            return
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        if hasattr(os, "fchmod") and nofollow:
+            try:
+                rfd = os.open(path, os.O_RDONLY | nofollow)
+                try:
+                    os.fchmod(rfd, 0o600)
+                finally:
+                    os.close(rfd)
+            except OSError:
+                pass
+            return
         try:
             os.chmod(path, 0o600)
         except OSError:
@@ -233,6 +265,39 @@ def _parse_int_setting(sec_cfg: dict[str, Any], key: str, default: int) -> int:
         return default
 
 
+def _open_audit_file_append(log_path: Path) -> tuple[Any, bool, int | None]:
+    """Open audit log safely for append; on POSIX reject symlinks atomically via O_NOFOLLOW."""
+    if os.name == "nt":
+        is_new = not log_path.exists()
+        handle = log_path.open("a", encoding="utf-8")
+        return handle, is_new, None
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    created = False
+    try:
+        fd = os.open(
+            log_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | nofollow,
+            0o600,
+        )
+        created = True
+    except FileExistsError:
+        fd = os.open(log_path, os.O_WRONLY | os.O_APPEND | nofollow, 0o600)
+
+    try:
+        mode = os.fstat(fd).st_mode
+        if not stat.S_ISREG(mode):
+            raise OSError("Audit log path is not a regular file.")
+        handle = os.fdopen(fd, "a", encoding="utf-8")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    return handle, created, handle.fileno()
+
+
 def record_security_event(
     event: str,
     payload: dict[str, Any],
@@ -243,9 +308,8 @@ def record_security_event(
     if not sec_cfg.get("audit_log_enabled", True):
         return False
 
-    raw_path = _get_configured_raw_audit_path(cfg)
     log_path = resolve_audit_log_path(cfg)
-    _warn_if_explicit_git_audit_path(raw_path, log_path)
+    _warn_if_git_audit_path(log_path)
     safe_event = _sanitize_string(str(event or "unknown"))
     safe_payload = _sanitize_payload(payload if isinstance(payload, dict) else {})
     if not isinstance(safe_payload, dict):
@@ -264,11 +328,15 @@ def record_security_event(
         with _AUDIT_LOCK:
             log_path.parent.mkdir(parents=True, exist_ok=True)
             _rotate_if_needed(log_path, max_bytes, backup_count)
-            is_new = not log_path.exists()
-            with log_path.open("a", encoding="utf-8") as handle:
+            handle, is_new, fd = _open_audit_file_append(log_path)
+            with handle:
+                if is_new and fd is not None:
+                    _restrict_file_permissions(log_path, fd=fd)
                 handle.write(line)
-            if is_new:
+                handle.flush()
+            if is_new and fd is None:
                 _restrict_file_permissions(log_path)
         return True
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError) as exc:
+        _warn_audit_error_once(exc)
         return False

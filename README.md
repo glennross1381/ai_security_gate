@@ -23,9 +23,9 @@ Think of `ai-security-gate` as a lightweight safety checkpoint that sits between
 Standalone, zero-dependency Python 3.10+ library and CLI implementing a 3-tier AI security pipeline:
 
 - **Tier 1 (`tier1/` package + `tier1_regex.py` facade):** Split into focused submodules (`normalization.py`, `redaction.py`, `html_smuggling.py`, `injections.py`) with `tier1_regex.py` re-exporting all symbols. Performs deterministic Unicode/bidi/variation-selector stripping, NFKC normalization, ReDoS-safe secret/DSN/PII redaction (emails, phone numbers, US SSNs, Luhn-checked credit cards, US ABA/labeled bank routing numbers, and labeled bank account numbers), optional user-path/IPv4 redaction, confusable/homoglyph and 8-language prompt-injection detection, bounded iterative nested-encoding inspection (depth up to 3 across base64, URL, HTML entity, `\xHH`, `\uHHHH`, and continuous hex, plus Unicode Tag codepoints), HTML/CF_HTML hidden-text detection (`inspect_html_hidden_text`), and XML/ChatML/Llama-3 boundary neutralization.
-- **Tier 2 (`tier2_local_llm.py` + `llm_backend.py`):** Optional local/private-LAN/HTTPS SLM triage with bounded overlapping chunking, fail-closed JSON validation, deterministic Tier 1 floor enforcement, offline fallback, and SSRF-hardened endpoint egress guards (no HTTP redirects, single-resolution DNS validation unwrapping IPv4-mapped IPv6, pinned-IP connections preserving `Host` and TLS SNI/cert verification).
-- **Tier 3 (`tier3_verifier.py`):** Output and command verifier with PowerShell backtick and Bash quote/backslash de-obfuscation covering destructive filesystem/SQL/cloud commands, RCE pipes, download-then-exec, reverse shells, obfuscated dynamic eval, secret exfiltration, boundary echoes, and unredacted credential leaks.
-- **Audit (`audit.py`):** Thread-safe, rotating, owner-only JSONL audit logger (POSIX `0o600` and best-effort Windows `icacls`) defaulting to the OS user-data directory (`%LOCALAPPDATA%\ai_security_gate\security_audit.jsonl`, `~/Library/Application Support/ai_security_gate/security_audit.jsonl`, or `$XDG_STATE_HOME`/`~/.local/state/ai_security_gate/security_audit.jsonl`) that records metadata/counts only, scrubs forbidden raw-content keys, and warns on stderr if explicitly configured inside a Git repository.
+- **Tier 2 (`tier2_local_llm.py` + `llm_backend.py`):** Optional local/private-LAN/HTTPS SLM triage with bounded overlapping chunking, middle-chunk truncation/partial-failure/conflict fail-closed handling, deterministic Tier 1 floor enforcement across all paths, offline fallback, and SSRF-hardened endpoint egress guards (cloud IMDS denied across all scopes, no HTTP redirects, no proxy on pinned requests, single-resolution DNS validation unwrapping IPv4-mapped IPv6, pinned-IP connections preserving `Host` and TLS SNI/cert verification, Bearer tokens withheld on non-loopback plaintext HTTP unless `llm.allow_plaintext_lan_auth` is `true`).
+- **Tier 3 (`tier3_verifier.py`):** Output and command verifier flagging hidden Unicode/bidi/tag smuggling with safe redacted labels, plus line-continuation, PowerShell backtick, `${IFS}`, `cmd.exe` caret (`^`), and Bash quote/backslash de-obfuscation covering destructive filesystem (`rm`, `shutil.rmtree(path=...)`, `find ... -delete`/`-exec rm -r`), SQL (`DROP`, `TRUNCATE` with or without `TABLE`, unqualified `DELETE`), and cloud commands, RCE pipes, download-then-exec, reverse shells, obfuscated dynamic eval, secret exfiltration, boundary echoes, and unredacted credential leaks.
+- **Audit (`audit.py`):** Thread-safe, rotating, owner-only JSONL audit logger (atomic POSIX `O_NOFOLLOW` + `fchmod 0o600`, best-effort Windows `icacls`) defaulting to the OS user-data directory (requiring absolute `LOCALAPPDATA` / `XDG_STATE_HOME`) that records metadata/counts only, scrubs forbidden raw-content keys, warns once per error type on write failures, and warns on stderr if any resolved path is inside a Git repository.
 
 No third-party runtime packages are required (`dependencies = []`).
 
@@ -43,7 +43,7 @@ python -m ai_security_gate --version
 
 ## CLI Usage
 
-Exit codes: `0` clean / warn / safe, `1` usage or I/O error, `2` blocked by policy or flagged risk.
+Exit codes: `0` clean / warn / safe, `1` usage or I/O error (including inputs over 2 MiB or invalid UTF-8), `2` blocked by policy or flagged risk.
 
 ```bash
 # Tier 1 + optional Tier 2 scan (default policy: block)
@@ -129,6 +129,7 @@ record_security_event("scan", {"blocked": False, "findings": t1.injection_findin
 - `llm.lan_lmstudio_url`: `""`
 - `llm.lan_api_key_env`: `"LAN_LLM_API_KEY"`
 - `llm.allow_remote_http`: `false`
+- `llm.allow_plaintext_lan_auth`: `false`
 
 Supported environment variables:
 
@@ -136,7 +137,7 @@ Supported environment variables:
 - `LAN_LLM_URL`: overrides `llm.lan_lmstudio_url` (restricted to loopback, private LAN IPs, or `https://` unless `llm.allow_remote_http` is `true`).
 - `LAN_LLM_API_KEY`: optional Bearer token sent only to `llm.lan_lmstudio_url`.
 
-Optional `config.local.json` in the repository root is deep-merged when present (gitignored).
+Optional `config.local.json` in the repository root is deep-merged only during default config discovery (skipped when `AI_SECURITY_GATE_CONFIG` is explicitly set) and fails closed if malformed (`injection_policy="block"`, `allow_remote_http=false`). `llm.lan_api_key_env` is allowlisted to non-sensitive key/token env var names. `doctor` scrubs any `user:pass@` userinfo from displayed URLs.
 
 ## License
 

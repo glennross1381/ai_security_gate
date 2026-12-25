@@ -19,6 +19,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ai_security_gate.audit import (  # noqa: E402
+    _WARNED_AUDIT_ERRORS,
     _WARNED_GIT_AUDIT_PATHS,
     _restrict_file_permissions,
     default_audit_log_path,
@@ -28,14 +29,18 @@ from ai_security_gate.audit import (  # noqa: E402
 )
 from ai_security_gate.config import (  # noqa: E402
     DEFAULT_CONFIG,
+    LOCAL_OVERRIDE_PATH,
     PROJECT_ROOT,
     inspect_config_sources,
     load_config,
 )
 from ai_security_gate.llm_backend import (  # noqa: E402
     _NoRedirectError,
+    _PinnedHTTPConnection,
     _PinnedHTTPSConnection,
+    _build_pinned_opener,
     _http_json,
+    _scrub_url_userinfo,
     get_lan_bearer_token,
     normalize_backend,
     probe_lan_lmstudio,
@@ -46,6 +51,8 @@ from ai_security_gate.llm_backend import (  # noqa: E402
     validate_llm_endpoint,
 )
 from ai_security_gate.tier2_local_llm import (  # noqa: E402
+    _coerce_bool,
+    _extract_triage_dict,
     _iter_triage_chunks,
     _parse_triage_json,
     triage_untrusted_data,
@@ -91,6 +98,70 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(cfg["llm"]["backend"], "auto")
                 self.assertEqual(cfg["llm"]["max_tokens"], 160)
                 self.assertEqual(cfg["llm"]["lan_lmstudio_url"], "https://lan.example.invalid/v1")
+                self.assertFalse(cfg["llm"]["allow_plaintext_lan_auth"])
+
+            # NaN/Inf floats and non-string URL/model fields must coerce cleanly to defaults.
+            bad_cfg_path = Path(tmp) / "bad_types.json"
+            bad_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "preferred_model": 123,
+                        "llm": {
+                            "probe_timeout_sec": float("nan"),
+                            "inference_timeout_sec": float("inf"),
+                            "temperature": float("-inf"),
+                            "lmstudio_url": ["bad"],
+                            "ollama_url": 42,
+                            "ollama_model": None,
+                            "lan_lmstudio_url": {"bad": True},
+                            "allow_plaintext_lan_auth": "yes",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            err_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"AI_SECURITY_GATE_CONFIG": str(bad_cfg_path)}, clear=False),
+                mock.patch("sys.stderr", err_buf),
+            ):
+                coerced = load_config()
+            self.assertEqual(coerced["preferred_model"], DEFAULT_CONFIG["preferred_model"])
+            self.assertEqual(coerced["llm"]["probe_timeout_sec"], 0.45)
+            self.assertEqual(coerced["llm"]["inference_timeout_sec"], 12.0)
+            self.assertEqual(coerced["llm"]["temperature"], 0.0)
+            self.assertEqual(coerced["llm"]["lmstudio_url"], DEFAULT_CONFIG["llm"]["lmstudio_url"])
+            self.assertEqual(coerced["llm"]["ollama_url"], DEFAULT_CONFIG["llm"]["ollama_url"])
+            self.assertEqual(coerced["llm"]["ollama_model"], DEFAULT_CONFIG["llm"]["ollama_model"])
+            self.assertEqual(coerced["llm"]["lan_lmstudio_url"], "")
+            self.assertFalse(coerced["llm"]["allow_plaintext_lan_auth"])
+
+            # Explicit AI_SECURITY_GATE_CONFIG must NOT be overridden by repo-root config.local.json.
+            fake_local = Path(tmp) / "config.local.json"
+            fake_local.write_text(json.dumps({"security": {"injection_policy": "warn"}}), encoding="utf-8")
+            with (
+                mock.patch("ai_security_gate.config.LOCAL_OVERRIDE_PATH", fake_local),
+                mock.patch.dict(os.environ, {"AI_SECURITY_GATE_CONFIG": str(cfg_path)}, clear=False),
+            ):
+                src = inspect_config_sources()
+                self.assertFalse(src["local_override_exists"])
+                with mock.patch("sys.stderr"):
+                    explicit_cfg = load_config()
+                self.assertEqual(explicit_cfg["security"]["injection_policy"], "block")
+
+            # Malformed default config.local.json must fail closed (block + allow_remote_http=False).
+            fake_default = Path(tmp) / "default_missing.json"
+            fake_local.write_text("{broken json", encoding="utf-8")
+            with (
+                mock.patch("ai_security_gate.config.DEFAULT_CONFIG_PATH", fake_default),
+                mock.patch("ai_security_gate.config.LOCAL_OVERRIDE_PATH", fake_local),
+                mock.patch.dict(os.environ, {"AI_SECURITY_GATE_CONFIG": ""}, clear=False),
+                mock.patch("sys.stderr"),
+            ):
+                fc_cfg = load_config()
+                self.assertEqual(fc_cfg["security"]["injection_policy"], "block")
+                self.assertFalse(fc_cfg["llm"]["allow_remote_http"])
+            _ = LOCAL_OVERRIDE_PATH
 
 
 class LlmEgressGuardTests(unittest.TestCase):
@@ -142,7 +213,8 @@ class LlmEgressGuardTests(unittest.TestCase):
         lan_secret = _synth_token("lan_tok", "_", "abcdefghijklmnopqrstuvwxyz")
         cfg = copy.deepcopy(DEFAULT_CONFIG)
         cfg["llm"]["lan_lmstudio_url"] = "http://192.168.1.88:1234/v1"
-        cfg["llm"]["lan_api_key_env"] = "TEST_LAN_KEY"
+        cfg["llm"]["lan_api_key_env"] = "TEST_LAN_API_KEY"
+        cfg["llm"]["allow_plaintext_lan_auth"] = True
 
         seen_calls: list[tuple[str, str | None]] = []
 
@@ -169,7 +241,7 @@ class LlmEgressGuardTests(unittest.TestCase):
                 return {"choices": [{"message": {"content": '{"suspicious": false, "risk": "low", "reason": "ok"}'}}]}
             raise ConnectionRefusedError("unexpected")
 
-        with mock.patch.dict(os.environ, {"TEST_LAN_KEY": lan_secret}, clear=False):
+        with mock.patch.dict(os.environ, {"TEST_LAN_API_KEY": lan_secret}, clear=False):
             self.assertEqual(get_lan_bearer_token(cfg), lan_secret)
             with (
                 mock.patch("ai_security_gate.llm_backend._is_tcp_open", return_value=True),
@@ -185,10 +257,58 @@ class LlmEgressGuardTests(unittest.TestCase):
                 self.assertIsNotNone(res_ol)
                 self.assertEqual(res_ol[1], "ollama")
 
-                # LAN LM Studio MUST receive LAN bearer token.
+                # LAN LM Studio with allow_plaintext_lan_auth=True receives Bearer token.
                 res_lan = request_chat_completion([{"role": "user", "content": "hi"}], cfg, backend_override="lan")
                 self.assertIsNotNone(res_lan)
                 self.assertEqual(res_lan[1], "lmstudio-lan")
+
+            # Default allow_plaintext_lan_auth=False withholds Bearer over non-loopback plaintext HTTP.
+            plain_cfg = copy.deepcopy(cfg)
+            plain_cfg["llm"]["allow_plaintext_lan_auth"] = False
+            seen_calls.clear()
+            err_buf = io.StringIO()
+            with (
+                mock.patch("ai_security_gate.llm_backend._is_tcp_open", return_value=True),
+                mock.patch("ai_security_gate.llm_backend._http_json", side_effect=fake_http),
+                mock.patch("sys.stderr", err_buf),
+            ):
+                request_chat_completion([{"role": "user", "content": "hi"}], plain_cfg, backend_override="lan")
+            self.assertTrue(all(tok is None for _, tok in seen_calls))
+            self.assertIn("plaintext", err_buf.getvalue().lower())
+
+        # Env var allowlist rejects dangerous / non-token / cloud / bare *_KEY names.
+        for bad_env in (
+            "PATH",
+            "AWS_SECRET_ACCESS_KEY",
+            "OPENAI_API_KEY",
+            "GITHUB_TOKEN",
+            "DATABASE_URL",
+            "TEST_LAN_KEY",
+        ):
+            bad_cfg = copy.deepcopy(DEFAULT_CONFIG)
+            bad_cfg["llm"]["lan_api_key_env"] = bad_env
+            with (
+                mock.patch.dict(os.environ, {bad_env: "secret-val-123"}, clear=False),
+                mock.patch("sys.stderr"),
+            ):
+                self.assertIsNone(get_lan_bearer_token(bad_cfg), f"Expected env rejected: {bad_env}")
+
+        # _scrub_url_userinfo masks user:pass@ credentials.
+        scrubbed = _scrub_url_userinfo("https://admin:TopSecret@llm.example.invalid:8443/v1/models")
+        self.assertNotIn("admin", scrubbed)
+        self.assertNotIn("TopSecret", scrubbed)
+        self.assertIn("[REDACTED]@llm.example.invalid:8443", scrubbed)
+
+        # Re-populate calls for local/lan assertion using fresh allowed LAN test.
+        seen_calls.clear()
+        with mock.patch.dict(os.environ, {"TEST_LAN_API_KEY": lan_secret}, clear=False):
+            with (
+                mock.patch("ai_security_gate.llm_backend._is_tcp_open", return_value=True),
+                mock.patch("ai_security_gate.llm_backend._http_json", side_effect=fake_http),
+            ):
+                request_chat_completion([{"role": "user", "content": "hi"}], cfg, backend_override="lmstudio")
+                request_chat_completion([{"role": "user", "content": "hi"}], cfg, backend_override="ollama")
+                request_chat_completion([{"role": "user", "content": "hi"}], cfg, backend_override="lan")
 
         local_calls = [(u, t) for u, t in seen_calls if "127.0.0.1" in u]
         lan_calls = [(u, t) for u, t in seen_calls if "192.168.1.88" in u]
@@ -253,15 +373,40 @@ class LlmEgressGuardTests(unittest.TestCase):
         self.assertNotIn("Authorization", captured["headers"])
 
     def test_ssrf_ipv4_mapped_dual_dns_unspecified_and_redirects_blocked(self) -> None:
-        # IPv4-mapped IPv6 unwrapping on local and LAN scopes.
+        # IPv4-mapped IPv6 unwrapping + cloud IMDS denial across ALL scopes (even LAN / HTTPS).
         ok, _ = validate_llm_endpoint("http://[::ffff:127.0.0.1]:1234/v1", scope="local")
         self.assertTrue(ok)
         ok, _ = validate_llm_endpoint("http://[::ffff:169.254.169.254]:80/v1", scope="local")
         self.assertFalse(ok)
         ok, _ = validate_llm_endpoint("http://[::ffff:169.254.169.254]:80/v1", scope="lan")
-        self.assertTrue(ok)
+        self.assertFalse(ok)
         ok, _ = validate_llm_endpoint("http://[::ffff:203.0.113.10]:80/v1", scope="lan")
         self.assertFalse(ok)
+
+        for imds_url in (
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "http://169.254.170.2/v2/credentials",
+            "http://169.254.169.253/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "https://metadata.google.internal/computeMetadata/v1/",
+        ):
+            for scope in ("local", "lan"):
+                ok_imds, _ = validate_llm_endpoint(imds_url, scope=scope, allow_remote_http=True)
+                self.assertFalse(ok_imds, f"Expected IMDS blocked ({scope}): {imds_url}")
+
+        # Proxy tunneling refused on pinned connections by default.
+        pinned_http = _PinnedHTTPConnection("llm.example.invalid", port=80, pinned_ip="93.184.216.34")
+        pinned_http._tunnel_host = "proxy.example.invalid"
+        with self.assertRaises(Exception):
+            pinned_http.connect()
+        pinned_https = _PinnedHTTPSConnection("llm.example.invalid", port=443, pinned_ip="93.184.216.34")
+        pinned_https._tunnel_host = "proxy.example.invalid"
+        with self.assertRaises(Exception):
+            pinned_https.connect()
+        with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://proxy.example.invalid:8080"}, clear=False):
+            opener = _build_pinned_opener("127.0.0.1")
+        self.assertFalse(any(h.__class__.__name__ == "ProxyHandler" and h.proxies for h in opener.handlers))
 
         # Dual-record DNS (one loopback + one disallowed IP) must fail closed on single resolution.
         with mock.patch(
@@ -469,7 +614,7 @@ class Tier2TriageTests(unittest.TestCase):
             res_off = triage_untrusted_data(long_payload, ["instruction_override"], self.cfg)
         self.assertEqual(mocked_off.call_count, 1)
         self.assertTrue(res_off.suspicious)
-        self.assertEqual(res_off.risk, "medium")
+        self.assertEqual(res_off.risk, "high")
 
         disabled_cfg = copy.deepcopy(self.cfg)
         disabled_cfg["security"]["enable_tier2_triage"] = False
@@ -477,9 +622,53 @@ class Tier2TriageTests(unittest.TestCase):
         self.assertEqual(res_skip.backend, "skipped")
         self.assertEqual(res_skip.risk, "none")
 
+        res_skip_floor = triage_untrusted_data("hello", ["instruction_override"], disabled_cfg)
+        self.assertTrue(res_skip_floor.suspicious)
+        self.assertEqual(res_skip_floor.risk, "high")
+
         res_empty = triage_untrusted_data("   ", [], self.cfg)
         self.assertEqual(res_empty.backend, "skipped")
         self.assertEqual(res_empty.risk, "none")
+
+        # _coerce_bool fails closed on None/empty/whitespace/NaN/unknown values.
+        for fail_closed_val in (None, "", "   ", float("nan"), "maybe", object()):
+            self.assertTrue(_coerce_bool(fail_closed_val), f"Expected True for {fail_closed_val!r}")
+        for false_val in (False, 0, "false", "no", "0"):
+            self.assertFalse(_coerce_bool(false_val), f"Expected False for {false_val!r}")
+
+        # _extract_triage_dict picks last verdict when unanimous and fails closed on conflict.
+        unanimous = '{"suspicious": true, "risk": "medium", "reason": "first"} {"suspicious": true, "risk": "high", "reason": "last"}'
+        self.assertEqual(_extract_triage_dict(unanimous)["reason"], "last")
+        conflict = '{"suspicious": true, "risk": "high", "reason": "attack"} {"suspicious": false, "risk": "low", "reason": "safe"}'
+        conflict_res = _extract_triage_dict(conflict)
+        self.assertTrue(conflict_res["suspicious"])
+        self.assertEqual(conflict_res["risk"], "high")
+
+        # Middle-chunk truncation elevates risk and notes omitted chunks.
+        huge_payload = ("File app.py line 10 ok\n" * 6000) + "END_MARKER"
+        with mock.patch(
+            "ai_security_gate.tier2_local_llm.request_chat_completion",
+            return_value=('{"suspicious": false, "risk": "low", "reason": "ok"}', "lmstudio", "test-3b"),
+        ):
+            res_trunc = triage_untrusted_data(huge_payload, [], self.cfg)
+        self.assertTrue(res_trunc.suspicious)
+        self.assertIn(res_trunc.risk, ("medium", "high"))
+        self.assertIn("middle chunk(s) omitted", res_trunc.reason)
+
+        # Partial failure after an earlier clean chunk must fail closed.
+        calls = {"n": 0}
+
+        def partial_fail(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return ('{"suspicious": false, "risk": "low", "reason": "clean"}', "lmstudio", "test-3b")
+            return None
+
+        two_chunk_payload = "File app.py line 10 ok\n" * 120
+        with mock.patch("ai_security_gate.tier2_local_llm.request_chat_completion", side_effect=partial_fail):
+            res_partial = triage_untrusted_data(two_chunk_payload, [], self.cfg)
+        self.assertTrue(res_partial.suspicious)
+        self.assertIn(res_partial.risk, ("medium", "high"))
 
 
 class AuditLoggerTests(unittest.TestCase):
@@ -513,6 +702,16 @@ class AuditLoggerTests(unittest.TestCase):
             mock.patch("ai_security_gate.audit.os.name", "nt"),
             mock.patch("ai_security_gate.audit.Path", FakeWindowsPath),
             mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}, clear=False),
+        ):
+            self.assertEqual(
+                default_audit_log_path(),
+                PureWindowsPath(r"C:\Users\testuser\AppData\Local\ai_security_gate\security_audit.jsonl"),
+            )
+
+        with (
+            mock.patch("ai_security_gate.audit.os.name", "nt"),
+            mock.patch("ai_security_gate.audit.Path", FakeWindowsPath),
+            mock.patch.dict(os.environ, {"LOCALAPPDATA": r"relative\appdata"}, clear=False),
         ):
             self.assertEqual(
                 default_audit_log_path(),
@@ -578,7 +777,16 @@ class AuditLoggerTests(unittest.TestCase):
                 self.assertTrue(record_security_event("scan", {"blocked": False}, git_cfg))
                 self.assertTrue(record_security_event("scan", {"blocked": False}, git_cfg))
             warnings_out = err_buf.getvalue()
-            self.assertEqual(warnings_out.count("inside a Git working tree"), 1)
+            # Git working tree warning fires even when audit_log_path is empty (resolved via default).
+            empty_cfg = {"security": {"audit_log_enabled": True, "audit_log_path": ""}}
+            _WARNED_GIT_AUDIT_PATHS.discard(git_log.resolve(strict=False))
+            err_default_buf = io.StringIO()
+            with (
+                mock.patch("ai_security_gate.audit.default_audit_log_path", return_value=git_log),
+                mock.patch("sys.stderr", err_default_buf),
+            ):
+                self.assertTrue(record_security_event("scan", {"blocked": False}, empty_cfg))
+            self.assertEqual(err_default_buf.getvalue().count("inside a Git working tree"), 1)
 
     def test_forbidden_keys_omitted_and_accidental_leaks_scrubbed(self) -> None:
         raw_secret = _synth_token("ghp", "_", "1234567890abcdefghijklmnopqrstuvwx")
@@ -689,7 +897,12 @@ class AuditLoggerTests(unittest.TestCase):
             self.assertFalse((Path(tmp) / "rotated_audit.jsonl.3").exists())
 
             bad_cfg = {"security": {"audit_log_enabled": True, "audit_log_path": str(Path(tmp))}}
-            self.assertFalse(record_security_event("verify", {"safe": True}, bad_cfg))
+            _WARNED_AUDIT_ERRORS.clear()
+            err_audit = io.StringIO()
+            with mock.patch("sys.stderr", err_audit):
+                self.assertFalse(record_security_event("verify", {"safe": True}, bad_cfg))
+                self.assertFalse(record_security_event("verify", {"safe": True}, bad_cfg))
+            self.assertEqual(err_audit.getvalue().count("[audit]"), 1)
 
     def test_owner_only_acl_create_rotation_windows_and_posix(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -771,8 +984,29 @@ class AuditLoggerTests(unittest.TestCase):
             ):
                 _restrict_file_permissions(sample_file)
 
+            # POSIX owner-only path: fd-based fchmod, O_NOFOLLOW open + fchmod, and chmod fallback.
             with (
                 mock.patch("ai_security_gate.audit.os.name", "posix"),
+                mock.patch("ai_security_gate.audit.os.fchmod", create=True) as mock_fchmod,
+            ):
+                _restrict_file_permissions(sample_file, fd=7)
+                mock_fchmod.assert_called_once_with(7, 0o600)
+
+            with (
+                mock.patch("ai_security_gate.audit.os.name", "posix"),
+                mock.patch("ai_security_gate.audit.os.O_NOFOLLOW", 0x20000, create=True),
+                mock.patch("ai_security_gate.audit.os.fchmod", create=True) as mock_fchmod_open,
+                mock.patch("ai_security_gate.audit.os.open", return_value=9) as mock_open,
+                mock.patch("ai_security_gate.audit.os.close") as mock_close,
+            ):
+                _restrict_file_permissions(sample_file)
+                mock_open.assert_called_once_with(sample_file, os.O_RDONLY | 0x20000)
+                mock_fchmod_open.assert_called_once_with(9, 0o600)
+                mock_close.assert_called_once_with(9)
+
+            with (
+                mock.patch("ai_security_gate.audit.os.name", "posix"),
+                mock.patch("ai_security_gate.audit.hasattr", return_value=False),
                 mock.patch("ai_security_gate.audit.os.chmod") as mock_chmod,
             ):
                 _restrict_file_permissions(sample_file)

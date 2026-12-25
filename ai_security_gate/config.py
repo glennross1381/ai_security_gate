@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,29 @@ OFFLINE_BACKEND_ALIASES = ("deterministic", "none", "offline", "fast")
 ALL_BACKEND_CHOICES = frozenset(VALID_BACKENDS + OFFLINE_BACKEND_ALIASES)
 
 _ALLOWED_INJECTION_POLICIES = frozenset({"warn", "block"})
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
+_ALLOWED_LAN_KEY_ENV_RE = re.compile(
+    r"^(?:LAN_LLM_API_KEY|[A-Z0-9_]{1,50}_(?:API_KEY|TOKEN|AUTH_TOKEN))$"
+)
+_DENIED_LAN_KEY_ENV_PREFIXES = (
+    "AWS_", "AZURE_", "GCP_", "GOOGLE_", "GEMINI_", "GITHUB_", "GH_", "GITLAB_",
+    "STRIPE_", "TWILIO_", "SENDGRID_", "SLACK_", "DISCORD_",
+    "OPENAI_", "ANTHROPIC_", "HF_", "HUGGING_FACE_",
+    "DOCKER_", "NPM_", "PYPI_", "TWINE_", "VAULT_",
+    "CLOUDFLARE_", "DIGITALOCEAN_", "DATABASE_", "DB_",
+    "REDIS_", "POSTGRES_", "MYSQL_", "MONGO_",
+    "SSH_", "GPG_", "PGP_", "KMS_", "TLS_", "SSL_",
+    "PRIVATE_", "SIGNING_", "SESSION_", "SECRET_",
+)
+
+
+def is_allowed_lan_api_key_env(env_name: str) -> bool:
+    """Return True if env_name is an allowlisted non-sensitive key/token env var for LAN LLM auth."""
+    if not env_name or not _ENV_VAR_NAME_RE.match(env_name):
+        return False
+    if not _ALLOWED_LAN_KEY_ENV_RE.match(env_name):
+        return False
+    return not env_name.startswith(_DENIED_LAN_KEY_ENV_PREFIXES)
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "preferred_model": "Llama-3.2-3B-Instruct",
@@ -30,6 +55,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "lan_lmstudio_url": "",
         "lan_api_key_env": "LAN_LLM_API_KEY",
         "allow_remote_http": False,
+        "allow_plaintext_lan_auth": False,
         "probe_timeout_sec": 0.45,
         "inference_timeout_sec": 12.0,
         "temperature": 0.0,
@@ -105,6 +131,11 @@ def _coerce_float(
             warnings.append(f"Invalid numeric value for '{key}'; using default {default}.")
         mapping[key] = default
         return default
+    if not math.isfinite(val):
+        if warnings is not None:
+            warnings.append(f"Non-finite numeric value for '{key}' ({raw}); using default {default}.")
+        mapping[key] = default
+        return default
     if (min_val is not None and val < min_val) or (max_val is not None and val > max_val):
         if warnings is not None:
             warnings.append(f"Out-of-range value for '{key}' ({val}); using default {default}.")
@@ -167,16 +198,28 @@ def _normalize_config(
     else:
         llm_cfg["backend"] = backend_str
 
-    llm_cfg.setdefault("lmstudio_url", llm_defaults["lmstudio_url"])
-    llm_cfg.setdefault("ollama_url", llm_defaults["ollama_url"])
-    llm_cfg.setdefault("ollama_model", llm_defaults["ollama_model"])
-    llm_cfg.setdefault("lan_lmstudio_url", llm_defaults["lan_lmstudio_url"])
+    for str_key, allow_empty in (
+        ("lmstudio_url", False),
+        ("ollama_url", False),
+        ("ollama_model", False),
+        ("lan_lmstudio_url", True),
+    ):
+        raw_str = llm_cfg.get(str_key, llm_defaults[str_key])
+        if not isinstance(raw_str, str) or (not allow_empty and not raw_str.strip()):
+            if str_key in llm_cfg and warnings is not None:
+                warnings.append(
+                    f"Invalid string for 'llm.{str_key}'; using default '{llm_defaults[str_key]}'."
+                )
+            llm_cfg[str_key] = llm_defaults[str_key]
+        else:
+            llm_cfg[str_key] = raw_str.strip()
 
     _coerce_float(llm_cfg, "probe_timeout_sec", 0.45, min_val=0.02, max_val=30.0, warnings=warnings)
     _coerce_float(llm_cfg, "inference_timeout_sec", 12.0, min_val=0.5, max_val=300.0, warnings=warnings)
     _coerce_float(llm_cfg, "temperature", 0.0, min_val=0.0, max_val=2.0, warnings=warnings)
     _coerce_int(llm_cfg, "max_tokens", 160, min_val=16, max_val=32768, warnings=warnings)
     _coerce_bool(llm_cfg, "allow_remote_http", False, warnings=warnings)
+    _coerce_bool(llm_cfg, "allow_plaintext_lan_auth", False, warnings=warnings)
 
     raw_key_env = llm_cfg.get("lan_api_key_env", "LAN_LLM_API_KEY")
     if not isinstance(raw_key_env, str):
@@ -184,7 +227,15 @@ def _normalize_config(
             warnings.append("Invalid llm.lan_api_key_env; defaulting to 'LAN_LLM_API_KEY'.")
         llm_cfg["lan_api_key_env"] = "LAN_LLM_API_KEY"
     else:
-        llm_cfg["lan_api_key_env"] = raw_key_env.strip()
+        cleaned_key_env = raw_key_env.strip()
+        if cleaned_key_env and not is_allowed_lan_api_key_env(cleaned_key_env):
+            if warnings is not None:
+                warnings.append(
+                    f"Disallowed llm.lan_api_key_env '{cleaned_key_env}'; defaulting to 'LAN_LLM_API_KEY'."
+                )
+            llm_cfg["lan_api_key_env"] = "LAN_LLM_API_KEY"
+        else:
+            llm_cfg["lan_api_key_env"] = cleaned_key_env
 
     sec_defaults = DEFAULT_CONFIG["security"]
     sec_cfg = data["security"]
@@ -215,8 +266,15 @@ def _normalize_config(
     else:
         sec_cfg["audit_log_path"] = raw_audit_path.strip()
 
-    if not isinstance(data.get("preferred_model"), str) or not data["preferred_model"].strip():
+    raw_preferred = data.get("preferred_model", DEFAULT_CONFIG["preferred_model"])
+    if not isinstance(raw_preferred, str) or not raw_preferred.strip():
+        if "preferred_model" in data and warnings is not None:
+            warnings.append(
+                f"Invalid preferred_model; using default '{DEFAULT_CONFIG['preferred_model']}'."
+            )
         data["preferred_model"] = DEFAULT_CONFIG["preferred_model"]
+    else:
+        data["preferred_model"] = raw_preferred.strip()
 
     return data
 
@@ -236,7 +294,7 @@ def inspect_config_sources(config_path: Path | None = None) -> dict[str, Any]:
     config_exists = primary_path.exists()
     using_defaults = (not explicit) and (not config_exists)
 
-    local_exists = config_path is None and LOCAL_OVERRIDE_PATH.exists()
+    local_exists = (not explicit) and LOCAL_OVERRIDE_PATH.exists()
     local_loaded = False
     local_error: str | None = None
 
@@ -273,14 +331,17 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
         data = _deep_merge(data, file_data)
 
     warnings: list[str] = []
+    local_override_failed = False
 
-    if config_path is None and LOCAL_OVERRIDE_PATH.exists():
+    if not explicit and LOCAL_OVERRIDE_PATH.exists():
         try:
             local_data = _read_json_object(LOCAL_OVERRIDE_PATH)
             data = _deep_merge(data, local_data)
         except (OSError, json.JSONDecodeError, ValueError) as exc:
+            local_override_failed = True
             warnings.append(
-                f"Ignoring malformed local override {LOCAL_OVERRIDE_PATH}: {exc}"
+                f"Malformed local override {LOCAL_OVERRIDE_PATH}: {exc}; "
+                "failing closed (injection_policy='block', allow_remote_http=False)."
             )
 
     env_lan = os.environ.get("LAN_LLM_URL", "").strip()
@@ -290,6 +351,9 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
         data["llm"]["lan_lmstudio_url"] = env_lan
 
     _normalize_config(data, warnings=warnings)
+    if local_override_failed:
+        data["security"]["injection_policy"] = "block"
+        data["llm"]["allow_remote_http"] = False
     for note in warnings:
         print(f"[config] {note}", file=sys.stderr)
 

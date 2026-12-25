@@ -6,6 +6,7 @@ import http.client
 import ipaddress
 import json
 import os
+import re
 import socket
 import ssl
 import sys
@@ -33,6 +34,80 @@ _IPV6_PRIVATE_LAN_NETS = (
     ipaddress.ip_network("fe80::/10"),
 )
 
+_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+    }
+)
+_METADATA_IPS = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("169.254.169.253"),
+        ipaddress.ip_address("169.254.170.2"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
+
+_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
+_SAFE_TOKEN_ENV_RE = re.compile(r"^(?:LAN_LLM_API_KEY|[A-Z0-9_]{1,50}_(?:API_KEY|TOKEN|AUTH_TOKEN))$")
+_DENIED_TOKEN_ENV_NAMES = frozenset(
+    {
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITLAB_TOKEN",
+        "HF_TOKEN",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "STRIPE_API_KEY",
+        "SLACK_TOKEN",
+        "SLACK_BOT_TOKEN",
+        "NPM_TOKEN",
+        "PYPI_TOKEN",
+        "DATABASE_URL",
+        "PATH",
+        "HOME",
+        "USER",
+        "USERNAME",
+        "SHELL",
+        "COMSPEC",
+        "LD_PRELOAD",
+        "PYTHONPATH",
+        "SSH_AUTH_SOCK",
+    }
+)
+_DENIED_TOKEN_ENV_PREFIXES = ("AWS_", "AZURE_", "GCP_", "GOOGLE_")
+
+
+def _scrub_url_userinfo(url: str) -> str:
+    """Mask embedded user:pass@ credentials before writing any URL to stderr."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "<invalid-url>"
+    if "@" not in parsed.netloc:
+        return url
+    _, hostport = parsed.netloc.rsplit("@", 1)
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, f"[REDACTED]@{hostport}", parsed.path, parsed.query, parsed.fragment)
+    )
+
+
+def _is_allowed_token_env_name(env_name: str) -> bool:
+    """Allowlist LAN Bearer token env var names to prevent arbitrary env exfiltration."""
+    if not env_name or not _ENV_NAME_RE.match(env_name):
+        return False
+    if env_name in _DENIED_TOKEN_ENV_NAMES:
+        return False
+    if env_name.startswith(_DENIED_TOKEN_ENV_PREFIXES):
+        return False
+    return bool(_SAFE_TOKEN_ENV_RE.match(env_name))
+
 
 class _NoRedirectError(urllib.error.HTTPError):
     """Raised when an LLM endpoint responds with an HTTP redirect."""
@@ -48,7 +123,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
             except Exception:
                 pass
         target = newurl or (headers.get("Location", "") if headers is not None else "")
-        detail = f" to '{target}'" if target else ""
+        detail = f" to '{_scrub_url_userinfo(target)}'" if target else ""
         raise _NoRedirectError(
             req.full_url,
             code,
@@ -76,8 +151,9 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
 
     def connect(self) -> None:
         if self._tunnel_host:
-            super().connect()
-            return
+            raise urllib.error.URLError(
+                "Refusing unpinned proxy tunnel for SSRF-validated LLM endpoint."
+            )
         self.sock = socket.create_connection(
             (self._pinned_ip, self.port),
             self.timeout,
@@ -94,8 +170,9 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self) -> None:
         if self._tunnel_host:
-            super().connect()
-            return
+            raise urllib.error.URLError(
+                "Refusing unpinned proxy tunnel for SSRF-validated LLM endpoint."
+            )
         raw_sock = socket.create_connection(
             (self._pinned_ip, self.port),
             self.timeout,
@@ -137,16 +214,23 @@ _DIRECT_OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
     _NoRedirectHandler(),
 )
-_REMOTE_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_REMOTE_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 
 
-def _build_pinned_opener(pinned_ip: str, *, use_proxy: bool = False) -> urllib.request.OpenerDirector:
+def _build_pinned_opener(
+    pinned_ip: str,
+    *,
+    allow_unpinned_proxy: bool = False,
+) -> urllib.request.OpenerDirector:
     handlers: list[urllib.request.BaseHandler] = [
         _NoRedirectHandler(),
         _PinnedHTTPHandler(pinned_ip=pinned_ip),
         _PinnedHTTPSHandler(pinned_ip=pinned_ip),
     ]
-    if not use_proxy:
+    if not allow_unpinned_proxy:
         handlers.insert(0, urllib.request.ProxyHandler({}))
     return urllib.request.build_opener(*handlers)
 
@@ -170,12 +254,23 @@ def _parse_ip(raw_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | No
         return None
 
 
+def _is_metadata_host(host: str) -> bool:
+    cleaned = host.strip().lower().strip("[]").rstrip(".")
+    return cleaned in _METADATA_HOSTS
+
+
+def _is_metadata_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return _unwrap_ip(ip) in _METADATA_IPS
+
+
 def _is_loopback_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return _unwrap_ip(ip).is_loopback
 
 
 def _is_private_lan_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     unwrapped = _unwrap_ip(ip)
+    if unwrapped in _METADATA_IPS:
+        return False
     if unwrapped.version == 4:
         return any(unwrapped in net for net in _IPV4_PRIVATE_LAN_NETS)
     return any(unwrapped in net for net in _IPV6_PRIVATE_LAN_NETS)
@@ -193,7 +288,7 @@ def _is_loopback_host(host: str) -> bool:
 
 
 def _is_private_lan_host(host: str) -> bool:
-    """Return True for localhost, loopback, RFC1918, link-local, CGNAT, or IPv6 ULA IPs."""
+    """Return True for localhost, loopback, RFC1918, non-IMDS link-local, CGNAT, or IPv6 ULA IPs."""
     cleaned = host.strip().lower().strip("[]")
     if not cleaned:
         return False
@@ -201,6 +296,25 @@ def _is_private_lan_host(host: str) -> bool:
         return True
     parsed_ip = _parse_ip(cleaned)
     return _is_private_lan_ip(parsed_ip) if parsed_ip is not None else False
+
+
+def _can_send_bearer_token(
+    base_url: str,
+    *,
+    allow_plaintext_lan_auth: bool = False,
+    pinned_ip: str | None = None,
+) -> bool:
+    """Allow Bearer tokens on HTTPS, loopback, or explicitly opted-in plaintext LAN HTTP."""
+    parsed = urllib.parse.urlparse(base_url.strip())
+    if parsed.scheme == "https":
+        return True
+    host = parsed.hostname or ""
+    if _is_loopback_host(host):
+        if pinned_ip is None:
+            return True
+        parsed_pin = _parse_ip(pinned_ip)
+        return parsed_pin is not None and _is_loopback_ip(parsed_pin)
+    return bool(allow_plaintext_lan_auth)
 
 
 def validate_llm_endpoint(
@@ -214,15 +328,23 @@ def validate_llm_endpoint(
     if not isinstance(base_url, str) or not base_url.strip():
         return False, "Endpoint URL is empty."
 
+    safe_url = _scrub_url_userinfo(base_url.strip())
     parsed = urllib.parse.urlparse(base_url.strip())
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return False, f"Unsupported or invalid endpoint URL: {base_url}"
+        return False, f"Unsupported or invalid endpoint URL: {safe_url}"
     try:
         _ = parsed.port
     except ValueError:
-        return False, f"Invalid port in endpoint URL: {base_url}"
+        return False, f"Invalid port in endpoint URL: {safe_url}"
 
     host = parsed.hostname
+    parsed_ip = _parse_ip(host)
+    if _is_metadata_host(host) or (parsed_ip is not None and _is_metadata_ip(parsed_ip)):
+        return (
+            False,
+            f"Cloud metadata endpoint '{safe_url}' is blocked across all scopes.",
+        )
+
     if scope == "local":
         if _is_loopback_host(host) or allow_non_loopback:
             return True, None
@@ -236,7 +358,7 @@ def validate_llm_endpoint(
             return True, None
         return (
             False,
-            f"LAN LLM endpoint '{base_url}' blocked: plaintext HTTP is restricted to loopback/private LAN IPs "
+            f"LAN LLM endpoint '{safe_url}' blocked: plaintext HTTP is restricted to loopback/private LAN IPs "
             "(use https:// or set llm.allow_remote_http=true).",
         )
 
@@ -254,17 +376,26 @@ def resolve_and_validate_llm_endpoint(
     if not isinstance(base_url, str) or not base_url.strip():
         return False, "Endpoint URL is empty.", None
 
+    safe_url = _scrub_url_userinfo(base_url.strip())
     parsed = urllib.parse.urlparse(base_url.strip())
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return False, f"Unsupported or invalid endpoint URL: {base_url}", None
+        return False, f"Unsupported or invalid endpoint URL: {safe_url}", None
     try:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
     except ValueError:
-        return False, f"Invalid port in endpoint URL: {base_url}", None
+        return False, f"Invalid port in endpoint URL: {safe_url}", None
 
     host = parsed.hostname
     if scope not in ("local", "lan"):
         return False, f"Unknown endpoint scope '{scope}'.", None
+
+    parsed_host_ip = _parse_ip(host)
+    if _is_metadata_host(host) or (parsed_host_ip is not None and _is_metadata_ip(parsed_host_ip)):
+        return (
+            False,
+            f"Cloud metadata endpoint '{safe_url}' is blocked across all scopes.",
+            None,
+        )
 
     if scope == "local" and not allow_non_loopback and not _is_loopback_host(host):
         return (
@@ -296,6 +427,12 @@ def resolve_and_validate_llm_endpoint(
         parsed_ip = _parse_ip(raw_ip)
         if parsed_ip is None:
             return False, f"Invalid resolved IP '{raw_ip}' for LLM endpoint host '{host}'.", None
+        if _is_metadata_ip(parsed_ip):
+            return (
+                False,
+                f"LLM endpoint '{safe_url}' resolved to blocked cloud metadata IP '{raw_ip}'.",
+                None,
+            )
         if parsed_ip.is_unspecified or parsed_ip.is_multicast:
             return False, f"LLM endpoint '{host}' resolved to disallowed IP '{raw_ip}'.", None
         if scope == "local" and not allow_non_loopback and not _is_loopback_ip(parsed_ip):
@@ -312,7 +449,7 @@ def resolve_and_validate_llm_endpoint(
         ):
             return (
                 False,
-                f"LAN LLM endpoint '{base_url}' blocked: host '{host}' resolved to public IP '{raw_ip}' "
+                f"LAN LLM endpoint '{safe_url}' blocked: host '{host}' resolved to public IP '{raw_ip}' "
                 "(use https:// or set llm.allow_remote_http=true).",
                 None,
             )
@@ -321,10 +458,17 @@ def resolve_and_validate_llm_endpoint(
 
 
 def get_lan_bearer_token(cfg: dict[str, Any]) -> str | None:
-    """Read optional Bearer token for lan_lmstudio_url from the configured environment variable."""
+    """Read optional Bearer token for lan_lmstudio_url from an allowlisted env var."""
     llm_cfg = cfg.get("llm") if isinstance(cfg, dict) and isinstance(cfg.get("llm"), dict) else {}
     env_name = str(llm_cfg.get("lan_api_key_env", "LAN_LLM_API_KEY")).strip()
     if not env_name:
+        return None
+    if not _is_allowed_token_env_name(env_name):
+        print(
+            f"[llm] Refusing disallowed llm.lan_api_key_env '{env_name}'; "
+            "use LAN_LLM_API_KEY or a non-cloud *_API_KEY / *_TOKEN / *_AUTH_TOKEN variable.",
+            file=sys.stderr,
+        )
         return None
     token = os.environ.get(env_name, "").strip()
     return token or None
@@ -369,11 +513,12 @@ def _http_json(
     *,
     bearer_token: str | None = None,
     pinned_ip: str | None = None,
+    allow_unpinned_proxy: bool = False,
 ) -> dict[str, Any]:
-    """Perform a bounded, no-redirect GET or POST JSON request using Python stdlib urllib."""
+    """Perform a bounded, no-redirect, no-proxy JSON request using Python stdlib urllib."""
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError(f"Unsupported or invalid HTTP URL: {url}")
+        raise ValueError(f"Unsupported or invalid HTTP URL: {_scrub_url_userinfo(url)}")
 
     data = None
     headers = {"Accept": "application/json"}
@@ -388,9 +533,10 @@ def _http_json(
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     safe_timeout = max(0.05, float(timeout))
     if pinned_ip is not None:
-        parsed_pin = _parse_ip(pinned_ip)
-        is_private = parsed_pin is not None and _is_private_lan_ip(parsed_pin)
-        open_fn = _build_pinned_opener(pinned_ip, use_proxy=not is_private).open
+        open_fn = _build_pinned_opener(
+            pinned_ip,
+            allow_unpinned_proxy=allow_unpinned_proxy,
+        ).open
     elif _is_private_lan_host(parsed.hostname):
         open_fn = _DIRECT_OPENER.open
     else:
@@ -457,12 +603,14 @@ def _probe_lmstudio_pinned(
     *,
     allow_non_loopback: bool = False,
     allow_remote_http: bool = False,
+    allow_plaintext_lan_auth: bool = False,
     bearer_token: str | None = None,
 ) -> tuple[str, str] | None:
     """Resolve once, validate policy, probe `/models`, and return (model_id, pinned_ip)."""
     clean_base = base_url.strip().rstrip("/")
     if not clean_base:
         return None
+    safe_base = _scrub_url_userinfo(clean_base)
     scope = "lan" if allow_non_loopback else "local"
     ok, reason, pinned_ip = resolve_and_validate_llm_endpoint(
         clean_base,
@@ -475,12 +623,24 @@ def _probe_lmstudio_pinned(
         return None
     if not _is_tcp_open(clean_base, timeout, pinned_ip=pinned_ip):
         return None
+    effective_token = bearer_token
+    if effective_token and not _can_send_bearer_token(
+        clean_base,
+        allow_plaintext_lan_auth=allow_plaintext_lan_auth,
+        pinned_ip=pinned_ip,
+    ):
+        print(
+            f"[llm] Withholding Bearer token over plaintext HTTP to '{safe_base}' "
+            "(use https:// or set llm.allow_plaintext_lan_auth=true).",
+            file=sys.stderr,
+        )
+        effective_token = None
     try:
-        if bearer_token:
+        if effective_token:
             resp = _http_json(
                 f"{clean_base}/models",
                 timeout=timeout,
-                bearer_token=bearer_token,
+                bearer_token=effective_token,
                 pinned_ip=pinned_ip,
             )
         else:
@@ -491,7 +651,7 @@ def _probe_lmstudio_pinned(
             )
     except urllib.error.HTTPError as exc:
         if exc.code in _REDIRECT_STATUS_CODES:
-            print(f"[llm] Blocked HTTP redirect ({exc.code}) probing '{clean_base}'.", file=sys.stderr)
+            print(f"[llm] Blocked HTTP redirect ({exc.code}) probing '{safe_base}'.", file=sys.stderr)
         exc.close()
         return None
     except Exception:
@@ -519,6 +679,7 @@ def probe_lmstudio(
     *,
     allow_non_loopback: bool = False,
     allow_remote_http: bool = False,
+    allow_plaintext_lan_auth: bool = False,
     bearer_token: str | None = None,
 ) -> str | None:
     """Return selected model id if an LM Studio OpenAI-compatible server is reachable."""
@@ -528,6 +689,7 @@ def probe_lmstudio(
         timeout=timeout,
         allow_non_loopback=allow_non_loopback,
         allow_remote_http=allow_remote_http,
+        allow_plaintext_lan_auth=allow_plaintext_lan_auth,
         bearer_token=bearer_token,
     )
     return res[0] if res is not None else None
@@ -539,6 +701,7 @@ def probe_lan_lmstudio(
     timeout: float = 0.45,
     *,
     allow_remote_http: bool = False,
+    allow_plaintext_lan_auth: bool = False,
     bearer_token: str | None = None,
 ) -> str | None:
     """Probe a LAN/remote OpenAI-compatible LM Studio endpoint under LAN egress policy."""
@@ -548,6 +711,7 @@ def probe_lan_lmstudio(
         timeout=timeout,
         allow_non_loopback=True,
         allow_remote_http=allow_remote_http,
+        allow_plaintext_lan_auth=allow_plaintext_lan_auth,
         bearer_token=bearer_token,
     )
 
@@ -563,6 +727,7 @@ def _probe_ollama_pinned(
     clean_base = base_url.strip().rstrip("/")
     if not clean_base:
         return None
+    safe_base = _scrub_url_userinfo(clean_base)
     ok, reason, pinned_ip = resolve_and_validate_llm_endpoint(
         clean_base,
         scope="local",
@@ -581,7 +746,7 @@ def _probe_ollama_pinned(
         )
     except urllib.error.HTTPError as exc:
         if exc.code in _REDIRECT_STATUS_CODES:
-            print(f"[llm] Blocked HTTP redirect ({exc.code}) probing '{clean_base}'.", file=sys.stderr)
+            print(f"[llm] Blocked HTTP redirect ({exc.code}) probing '{safe_base}'.", file=sys.stderr)
         exc.close()
         return None
     except Exception:
@@ -630,21 +795,31 @@ def _chat_openai_compat(
     *,
     allow_non_loopback: bool = False,
     allow_remote_http: bool = False,
+    allow_plaintext_lan_auth: bool = False,
     bearer_token: str | None = None,
 ) -> tuple[str, str] | None:
     """Probe and execute a chat completion against an OpenAI-compatible server using one pinned IP."""
     clean_base = base_url.strip().rstrip("/")
+    safe_base = _scrub_url_userinfo(clean_base)
     probed = _probe_lmstudio_pinned(
         clean_base,
         preferred_model,
         timeout=probe_timeout,
         allow_non_loopback=allow_non_loopback,
         allow_remote_http=allow_remote_http,
+        allow_plaintext_lan_auth=allow_plaintext_lan_auth,
         bearer_token=bearer_token,
     )
     if not probed:
         return None
     model_id, pinned_ip = probed
+    effective_token = bearer_token
+    if effective_token and not _can_send_bearer_token(
+        clean_base,
+        allow_plaintext_lan_auth=allow_plaintext_lan_auth,
+        pinned_ip=pinned_ip,
+    ):
+        effective_token = None
     try:
         payload = {
             "model": model_id,
@@ -652,12 +827,12 @@ def _chat_openai_compat(
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
-        if bearer_token:
+        if effective_token:
             resp = _http_json(
                 f"{clean_base}/chat/completions",
                 payload=payload,
                 timeout=inf_timeout,
-                bearer_token=bearer_token,
+                bearer_token=effective_token,
                 pinned_ip=pinned_ip,
             )
         else:
@@ -681,7 +856,7 @@ def _chat_openai_compat(
         return content, model_id
     except urllib.error.HTTPError as exc:
         if exc.code in _REDIRECT_STATUS_CODES:
-            print(f"[llm] Blocked HTTP redirect ({exc.code}) calling '{clean_base}'.", file=sys.stderr)
+            print(f"[llm] Blocked HTTP redirect ({exc.code}) calling '{safe_base}'.", file=sys.stderr)
         exc.close()
         return None
     except Exception:
@@ -699,6 +874,7 @@ def _chat_ollama(
 ) -> tuple[str, str] | None:
     """Probe and execute a chat completion against a local Ollama server using one pinned IP."""
     clean_base = base_url.strip().rstrip("/")
+    safe_base = _scrub_url_userinfo(clean_base)
     probed = _probe_ollama_pinned(clean_base, preferred_model, timeout=probe_timeout)
     if not probed:
         return None
@@ -726,7 +902,7 @@ def _chat_ollama(
         return content, model_name
     except urllib.error.HTTPError as exc:
         if exc.code in _REDIRECT_STATUS_CODES:
-            print(f"[llm] Blocked HTTP redirect ({exc.code}) calling '{clean_base}'.", file=sys.stderr)
+            print(f"[llm] Blocked HTTP redirect ({exc.code}) calling '{safe_base}'.", file=sys.stderr)
         exc.close()
         return None
     except Exception:
@@ -765,6 +941,7 @@ def request_chat_completion(
     ol_pref = str(llm_cfg.get("ollama_model", "llama3.2:3b"))
     lan_url = str(llm_cfg.get("lan_lmstudio_url", "")).strip()
     allow_remote_http = bool(llm_cfg.get("allow_remote_http", False))
+    allow_plaintext_lan_auth = bool(llm_cfg.get("allow_plaintext_lan_auth", False))
 
     if choice in ("auto", "lmstudio"):
         res = _chat_openai_compat(
@@ -796,6 +973,7 @@ def request_chat_completion(
             max_tokens,
             allow_non_loopback=True,
             allow_remote_http=allow_remote_http,
+            allow_plaintext_lan_auth=allow_plaintext_lan_auth,
             bearer_token=lan_token,
         )
         if res is not None:

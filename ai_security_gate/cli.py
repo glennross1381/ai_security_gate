@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import re
 import sys
+import urllib.parse
 from pathlib import Path
+from typing import Any
 
 from . import __version__
 from .audit import is_path_inside_git_repo, record_security_event, resolve_audit_log_path
@@ -18,9 +21,11 @@ from .llm_backend import (
     probe_lmstudio,
     probe_ollama,
 )
-from .tier1_regex import sanitize_untrusted_text
+from .tier1_regex import inspect_html_hidden_text, sanitize_untrusted_text
 from .tier2_local_llm import triage_untrusted_data
 from .tier3_verifier import verify_model_output
+
+MAX_INPUT_BYTES = 2_000_000  # 2 MiB bounded input cap
 
 
 def _configure_console_utf8() -> None:
@@ -90,11 +95,122 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _scrub_url_userinfo(url: str) -> str:
+    """Replace userinfo (user:pass@) in URLs with [REDACTED]@ for safe display."""
+    if not url:
+        return url
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return re.sub(r"://[^/@\s]+@", "://[REDACTED]@", url)
+    if parsed.username is None and parsed.password is None:
+        return url
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        return re.sub(r"://[^/@\s]+@", "://[REDACTED]@", url)
+    port_suffix = f":{port}" if port is not None else ""
+    netloc = f"[REDACTED]@{host}{port_suffix}"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _record_audit_event(event: str, payload: dict[str, Any], cfg: dict[str, Any]) -> None:
+    """Record an audit event and emit a stderr warning when enabled logging fails."""
+    sec_cfg = cfg.get("security", {}) if isinstance(cfg, dict) else {}
+    enabled = bool(sec_cfg.get("audit_log_enabled", True)) if isinstance(sec_cfg, dict) else True
+    if not record_security_event(event, payload, cfg) and enabled:
+        print(f"[audit] Warning: failed to write '{event}' event to audit log.", file=sys.stderr)
+
+
 def _read_utf8_file(path: Path, label: str) -> str:
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_INPUT_BYTES + 1)
     except OSError as exc:
         raise ValueError(f"Failed to read {label} '{path}': {exc}") from exc
+    if len(raw) > MAX_INPUT_BYTES:
+        raise ValueError(f"{label.capitalize()} '{path}' exceeds maximum allowed size ({MAX_INPUT_BYTES} bytes).")
+    try:
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{label.capitalize()} '{path}' is not valid UTF-8: {exc}") from exc
+
+
+def _read_bounded_stdin() -> str:
+    """Read stdin up to MAX_INPUT_BYTES using strict UTF-8 decoding."""
+    buffer = getattr(sys.stdin, "buffer", None)
+    if buffer is not None:
+        raw = buffer.read(MAX_INPUT_BYTES + 1)
+        if len(raw) > MAX_INPUT_BYTES:
+            raise ValueError(f"Standard input exceeds maximum allowed size ({MAX_INPUT_BYTES} bytes).")
+        try:
+            return raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Standard input is not valid UTF-8: {exc}") from exc
+
+    stdin_text = sys.stdin.read(MAX_INPUT_BYTES + 1)
+    try:
+        encoded_len = len(stdin_text.encode("utf-8", errors="strict"))
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"Standard input is not valid UTF-8: {exc}") from exc
+    if encoded_len > MAX_INPUT_BYTES:
+        raise ValueError(f"Standard input exceeds maximum allowed size ({MAX_INPUT_BYTES} bytes).")
+    return stdin_text
+
+
+def _build_triage_text(
+    base_sanitized: str,
+    raw_text: str,
+    html_context: str | None,
+    findings: list[str],
+    *,
+    redact_secrets_enabled: bool,
+    redact_pii_enabled: bool,
+    redact_paths: bool,
+) -> str:
+    """Include sanitized hidden HTML snippets or HTML context when forwarding to Tier 2 triage."""
+    snippets: list[str] = []
+    html_sources: list[str] = []
+    if html_context:
+        html_sources.append(html_context)
+    if raw_text and any(f.startswith("hidden_") for f in findings):
+        html_sources.append(raw_text)
+
+    for src in html_sources:
+        _, found_snippets = inspect_html_hidden_text(src)
+        for snip in found_snippets:
+            if snip not in snippets:
+                snippets.append(snip)
+
+    sanitized_snippets: list[str] = []
+    for snip in snippets:
+        clean_snip = sanitize_untrusted_text(
+            snip,
+            redact_secrets_enabled=redact_secrets_enabled,
+            redact_pii=redact_pii_enabled,
+            redact_paths=redact_paths,
+            strict=False,
+        ).sanitized_text.strip()
+        if clean_snip and clean_snip not in sanitized_snippets:
+            sanitized_snippets.append(clean_snip)
+
+    if sanitized_snippets:
+        extra = "[HTML hidden context]\n" + "\n".join(sanitized_snippets)
+        return f"{base_sanitized}\n{extra}" if base_sanitized.strip() else extra
+
+    if html_context and not base_sanitized.strip():
+        return sanitize_untrusted_text(
+            html_context,
+            redact_secrets_enabled=redact_secrets_enabled,
+            redact_pii=redact_pii_enabled,
+            redact_paths=redact_paths,
+            strict=False,
+        ).sanitized_text
+
+    return base_sanitized
 
 
 def _resolve_input_text(
@@ -112,7 +228,7 @@ def _resolve_input_text(
     if arg_text:
         return arg_text, True
     if not sys.stdin.isatty():
-        stdin_text = sys.stdin.read()
+        stdin_text = _read_bounded_stdin()
         if stdin_text:
             return stdin_text, True
     if allow_empty_if_html:
@@ -171,8 +287,17 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         if args.triage and not sec_cfg.get("enable_tier2_triage", True):
             triage_cfg = copy.deepcopy(cfg)
             triage_cfg.setdefault("security", {})["enable_tier2_triage"] = True
-        triage_res = triage_untrusted_data(
+        triage_text = _build_triage_text(
             t1.sanitized_text,
+            raw_text,
+            html_context,
+            t1.injection_findings,
+            redact_secrets_enabled=redact_secrets_enabled,
+            redact_pii_enabled=redact_pii_enabled,
+            redact_paths=redact_paths,
+        )
+        triage_res = triage_untrusted_data(
+            triage_text,
             t1.injection_findings,
             triage_cfg,
             backend_override=args.backend,
@@ -181,7 +306,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     has_triggers = bool(t1.injection_findings or (triage_res is not None and triage_res.suspicious))
     blocked = bool(strict_mode and has_triggers)
 
-    record_security_event(
+    _record_audit_event(
         "scan",
         {
             "policy": policy_name,
@@ -257,7 +382,7 @@ def _cmd_redact(args: argparse.Namespace) -> int:
         strict=False,
     )
 
-    record_security_event(
+    _record_audit_event(
         "redact",
         {
             "redaction_counts": res.redaction_counts,
@@ -284,7 +409,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         return 1
 
     res = verify_model_output(raw_text)
-    record_security_event(
+    _record_audit_event(
         "verify",
         {
             "safe": res.safe,
@@ -329,6 +454,7 @@ def _cmd_doctor() -> int:
             preferred,
             timeout=timeout,
             allow_remote_http=bool(llm_cfg.get("allow_remote_http", False)),
+            allow_plaintext_lan_auth=bool(llm_cfg.get("allow_plaintext_lan_auth", False)),
             bearer_token=lan_token,
         )
         if lan_url
@@ -345,7 +471,7 @@ def _cmd_doctor() -> int:
     if sources["local_override_loaded"]:
         local_status = f"{sources['local_override_path']} (loaded)"
     elif sources["local_override_exists"]:
-        local_status = f"{sources['local_override_path']} (INVALID, ignored: {sources['local_override_error']})"
+        local_status = f"{sources['local_override_path']} (INVALID, fail-closed: {sources['local_override_error']})"
     else:
         local_status = f"{sources['local_override_path']} (not present)"
 
@@ -358,8 +484,7 @@ def _cmd_doctor() -> int:
     )
     audit_path = resolve_audit_log_path(cfg)
     audit_state = "enabled" if sec_cfg.get("audit_log_enabled", True) else "disabled"
-    raw_audit_cfg = str(sec_cfg.get("audit_log_path", "") or "").strip()
-    git_warn = " [WARNING: inside git repo]" if (raw_audit_cfg and is_path_inside_git_repo(audit_path)) else ""
+    git_warn = " [WARNING: inside git repo]" if is_path_inside_git_repo(audit_path) else ""
 
     print(f"Version:     {__version__}")
     print(f"Config:      {cfg_status}")
@@ -367,12 +492,12 @@ def _cmd_doctor() -> int:
     print(f"Security:    {sec_summary}")
     print(f"Audit log:   {audit_path} ({audit_state}){git_warn}")
     print(f"Backend cfg: {llm_cfg.get('backend', 'auto')} (preferred: {preferred})")
-    print(f"LM Studio:   {lms_url} -> {lms_model or 'OFFLINE'}")
-    print(f"Ollama:      {ol_url} -> {ol_model or 'OFFLINE'}")
+    print(f"LM Studio:   {_scrub_url_userinfo(lms_url)} -> {lms_model or 'OFFLINE'}")
+    print(f"Ollama:      {_scrub_url_userinfo(ol_url)} -> {ol_model or 'OFFLINE'}")
     if lan_url:
         lan_note = " (env: LAN_LLM_URL)" if sources["lan_env"] else ""
         auth_note = " | bearer=set" if lan_token else " | bearer=unset"
-        print(f"LAN LLM:     {lan_url}{lan_note}{auth_note} -> {lan_model or 'OFFLINE'}")
+        print(f"LAN LLM:     {_scrub_url_userinfo(lan_url)}{lan_note}{auth_note} -> {lan_model or 'OFFLINE'}")
     print("Fallback:    deterministic rule-engine READY")
     return 0
 

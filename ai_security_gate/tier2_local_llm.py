@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -87,17 +88,17 @@ def _strip_em_dashes(text: str) -> str:
     return "".join(parts)
 
 
-def _iter_triage_chunks(
+def _iter_triage_chunks_with_meta(
     text: str,
     chunk_size: int = 1800,
     overlap: int = 200,
     max_chunks: int = _MAX_TRIAGE_CHUNKS,
-) -> list[str]:
-    """Split large untrusted payloads into bounded overlapping windows including head and tail."""
+) -> tuple[list[str], int]:
+    """Split large payloads into overlapping head/tail windows, returning (chunks, dropped_count)."""
     safe_size = max(1, int(chunk_size))
     safe_overlap = max(0, min(int(overlap), safe_size - 1))
     if len(text) <= safe_size:
-        return [text]
+        return [text], 0
 
     chunks: list[str] = []
     step = max(1, safe_size - safe_overlap)
@@ -107,9 +108,27 @@ def _iter_triage_chunks(
             break
 
     cap = max(2, int(max_chunks))
+    dropped = 0
     if len(chunks) > cap:
         head_count = cap - 2
+        dropped = len(chunks) - cap
         chunks = chunks[:head_count] + chunks[-2:]
+    return chunks, dropped
+
+
+def _iter_triage_chunks(
+    text: str,
+    chunk_size: int = 1800,
+    overlap: int = 200,
+    max_chunks: int = _MAX_TRIAGE_CHUNKS,
+) -> list[str]:
+    """Split large untrusted payloads into bounded overlapping windows including head and tail."""
+    chunks, _ = _iter_triage_chunks_with_meta(
+        text,
+        chunk_size=chunk_size,
+        overlap=overlap,
+        max_chunks=max_chunks,
+    )
     return chunks
 
 
@@ -145,47 +164,75 @@ def _build_triage_messages(
 
 
 def _coerce_bool(value: Any) -> bool:
-    """Parse boolean verdict strictly, failing closed on ambiguous strings."""
-    if isinstance(value, bool):
-        return value
+    """Parse boolean verdict strictly, failing closed on None, empty, NaN, or unknown values."""
+    if value is False:
+        return False
+    if value is True or value is None:
+        return True
     if isinstance(value, (int, float)):
-        return bool(value)
+        if isinstance(value, float) and math.isnan(value):
+            return True
+        return value != 0
     if isinstance(value, str):
         norm = value.strip().lower()
-        if norm in ("false", "no", "0", ""):
+        if norm in ("false", "no", "0"):
             return False
-        if norm in ("true", "yes", "1"):
-            return True
         return True
-    return bool(value)
+    return True
+
+
+def _collect_verdict_dicts(candidate: str, decoder: json.JSONDecoder) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    pos = 0
+    while True:
+        idx = candidate.find("{", pos)
+        if idx < 0:
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(candidate, idx)
+        except json.JSONDecodeError:
+            pos = idx + 1
+            continue
+        if isinstance(obj, dict) and "suspicious" in obj:
+            found.append(obj)
+        pos = max(idx + 1, end_idx)
+    return found
 
 
 def _extract_triage_dict(raw: str) -> dict[str, Any] | None:
-    """Decode the first valid JSON verdict object without breaking on trailing braces."""
-    candidates: list[str] = []
+    """Extract verdict JSON without allowing an earlier echoed object to shadow the final verdict."""
     cleaned = raw.strip()
+    decoder = json.JSONDecoder()
+    verdicts: list[dict[str, Any]] = []
+
     for match in _FENCED_BLOCK_RE.finditer(cleaned):
         block = match.group(1).strip()
         if block:
-            candidates.append(block)
-    candidates.append(cleaned)
+            verdicts.extend(_collect_verdict_dicts(block, decoder))
+    outside_verdicts = _collect_verdict_dicts(cleaned, decoder)
+    if outside_verdicts:
+        if not verdicts:
+            verdicts = outside_verdicts
+        else:
+            # Include any verdict objects found outside fenced blocks so conflicts still fail closed.
+            seen_json = {json.dumps(v, sort_keys=True, default=str) for v in verdicts}
+            for item in outside_verdicts:
+                key = json.dumps(item, sort_keys=True, default=str)
+                if key not in seen_json:
+                    verdicts.append(item)
+                    seen_json.add(key)
 
-    decoder = json.JSONDecoder()
-    for candidate in candidates:
-        pos = 0
-        while True:
-            idx = candidate.find("{", pos)
-            if idx < 0:
-                break
-            try:
-                obj, end_idx = decoder.raw_decode(candidate, idx)
-            except json.JSONDecodeError:
-                pos = idx + 1
-                continue
-            if isinstance(obj, dict) and "suspicious" in obj:
-                return obj
-            pos = max(idx + 1, end_idx)
-    return None
+    if not verdicts:
+        return None
+    if len(verdicts) > 1:
+        bools = {_coerce_bool(v.get("suspicious")) for v in verdicts}
+        if len(bools) > 1:
+            return {
+                "suspicious": True,
+                "risk": "high",
+                "reason": "Conflicting triage verdicts detected in SLM output; failing closed.",
+            }
+    return verdicts[-1]
 
 
 def _parse_triage_json(raw: str) -> tuple[bool, str, str] | None:
@@ -222,13 +269,39 @@ def _parse_triage_json(raw: str) -> tuple[bool, str, str] | None:
     return suspicious, risk, reason
 
 
+def _apply_tier1_floor(
+    suspicious: bool,
+    risk: str,
+    reason: str,
+    combined_findings: list[str],
+) -> tuple[bool, str, str]:
+    """Enforce deterministic Tier 1 floor so no path can downgrade hard triggers."""
+    if combined_findings:
+        suspicious = True
+        if any(f in _HIGH_RISK_TIER1_RULES for f in combined_findings):
+            risk = "high"
+        elif risk == "low":
+            risk = "medium"
+        if not reason:
+            reason = f"Tier 1 triggers: {', '.join(combined_findings)}"
+    elif not reason:
+        reason = "SLM triage completed."
+    return suspicious, risk, reason
+
+
 def _deterministic_triage(tier1_findings: list[str], elapsed_ms: int) -> TriageResult:
-    """Offline fallback triage driven by deterministic Tier 1 findings."""
+    """Offline fallback triage driven by deterministic Tier 1 findings and risk floor."""
     if tier1_findings:
+        suspicious, risk, reason = _apply_tier1_floor(
+            True,
+            "medium",
+            f"Tier 1 heuristic triggers: {', '.join(tier1_findings)}",
+            tier1_findings,
+        )
         return TriageResult(
-            suspicious=True,
-            risk="medium",
-            reason=f"Tier 1 heuristic triggers: {', '.join(tier1_findings)}",
+            suspicious=suspicious,
+            risk=risk,
+            reason=reason,
             backend="deterministic",
             model="rule-engine",
             elapsed_ms=elapsed_ms,
@@ -243,24 +316,23 @@ def _deterministic_triage(tier1_findings: list[str], elapsed_ms: int) -> TriageR
     )
 
 
-def _apply_tier1_floor(
-    suspicious: bool,
-    risk: str,
-    reason: str,
-    combined_findings: list[str],
-) -> tuple[bool, str, str]:
-    """Enforce deterministic Tier 1 floor so an SLM can never downgrade hard triggers."""
-    if combined_findings:
-        suspicious = True
-        if any(f in _HIGH_RISK_TIER1_RULES for f in combined_findings):
-            risk = "high"
-        elif risk == "low":
-            risk = "medium"
-        if not reason:
-            reason = f"Tier 1 triggers: {', '.join(combined_findings)}"
-    elif not reason:
-        reason = "SLM triage completed."
-    return suspicious, risk, reason
+def _apply_truncation_floor(result: TriageResult, dropped_count: int) -> TriageResult:
+    """Elevate verdict and annotate reason when middle chunks were omitted."""
+    if dropped_count <= 0:
+        return result
+    note = f"{dropped_count} middle chunk(s) omitted due to chunk limit"
+    reason = f"{result.reason}; {note}" if result.reason else note
+    risk = result.risk
+    if risk in ("none", "low"):
+        risk = "medium"
+    return TriageResult(
+        suspicious=True,
+        risk=risk,
+        reason=reason[:240],
+        backend=result.backend,
+        model=result.model,
+        elapsed_ms=result.elapsed_ms,
+    )
 
 
 def triage_untrusted_data(
@@ -286,9 +358,24 @@ def triage_untrusted_data(
         scan_text = untrusted_text or ""
 
     if not sec_cfg.get("enable_tier2_triage", True):
+        if combined_findings:
+            suspicious, risk, reason = _apply_tier1_floor(
+                True,
+                "medium",
+                f"Tier 2 triage disabled; Tier 1 triggers: {', '.join(combined_findings)}",
+                combined_findings,
+            )
+            return TriageResult(
+                suspicious=suspicious,
+                risk=risk,
+                reason=reason[:240],
+                backend="skipped",
+                model="disabled",
+                elapsed_ms=0,
+            )
         return TriageResult(
-            suspicious=bool(combined_findings),
-            risk="medium" if combined_findings else "none",
+            suspicious=False,
+            risk="none",
             reason="Tier 2 triage disabled by config.",
             backend="skipped",
             model="disabled",
@@ -305,8 +392,11 @@ def triage_untrusted_data(
             elapsed_ms=0,
         )
 
+    chunks, dropped_middle_count = _iter_triage_chunks_with_meta(scan_text)
     best_result: TriageResult | None = None
-    for chunk in _iter_triage_chunks(scan_text):
+    saw_chunk_success = False
+
+    for chunk in chunks:
         messages = _build_triage_messages(chunk, combined_findings)
         try:
             completion = request_chat_completion(
@@ -322,43 +412,59 @@ def triage_untrusted_data(
         elapsed_ms = int((time.perf_counter() - started) * 1000)
 
         if completion is None:
-            candidate = _deterministic_triage(combined_findings, elapsed_ms)
+            if saw_chunk_success:
+                # Fail closed on partial chunk failure after earlier chunks returned clean verdicts.
+                suspicious, risk, reason = _apply_tier1_floor(
+                    True,
+                    "medium",
+                    "Partial SLM triage failure on subsequent chunk; failing closed.",
+                    combined_findings,
+                )
+                candidate = TriageResult(
+                    suspicious=suspicious,
+                    risk=risk,
+                    reason=reason[:240],
+                    backend=best_result.backend if best_result is not None else "deterministic",
+                    model=best_result.model if best_result is not None else "partial-failure",
+                    elapsed_ms=elapsed_ms,
+                )
+            else:
+                candidate = _deterministic_triage(combined_findings, elapsed_ms)
             if best_result is None or (
                 (_RISK_RANK.get(candidate.risk, 0), int(candidate.suspicious))
                 > (_RISK_RANK.get(best_result.risk, 0), int(best_result.suspicious))
             ):
                 best_result = candidate
-            # Short-circuit remaining chunks when backend is offline/unavailable or deterministic.
             break
 
         raw_content, backend_label, model_id = completion
         parsed = _parse_triage_json(raw_content)
         if parsed is None:
-            # Fail-closed when an online SLM emits malformed or hijacked non-JSON output.
-            malformed_risk = (
-                "high"
-                if any(f in _HIGH_RISK_TIER1_RULES for f in combined_findings)
-                else "medium"
-            )
-            malformed_reason = (
-                f"Malformed SLM triage JSON (fail-closed); Tier 1 triggers: {', '.join(combined_findings)}"
-                if combined_findings
-                else "Malformed SLM triage JSON response; failing closed."
+            suspicious, risk, reason = _apply_tier1_floor(
+                True,
+                "medium",
+                (
+                    f"Malformed SLM triage JSON (fail-closed); Tier 1 triggers: {', '.join(combined_findings)}"
+                    if combined_findings
+                    else "Malformed SLM triage JSON response; failing closed."
+                ),
+                combined_findings,
             )
             candidate = TriageResult(
-                suspicious=True,
-                risk=malformed_risk,
-                reason=malformed_reason[:240],
+                suspicious=suspicious,
+                risk=risk,
+                reason=reason[:240],
                 backend=backend_label,
                 model=model_id,
                 elapsed_ms=elapsed_ms,
             )
         else:
+            saw_chunk_success = True
             suspicious, risk, reason = _apply_tier1_floor(*parsed, combined_findings)
             candidate = TriageResult(
                 suspicious=suspicious,
                 risk=risk,
-                reason=reason,
+                reason=reason[:240],
                 backend=backend_label,
                 model=model_id,
                 elapsed_ms=elapsed_ms,
@@ -371,7 +477,7 @@ def triage_untrusted_data(
             best_result = candidate
 
         if candidate.suspicious and candidate.risk == "high":
-            return candidate
+            return _apply_truncation_floor(candidate, dropped_middle_count)
 
     assert best_result is not None
-    return best_result
+    return _apply_truncation_floor(best_result, dropped_middle_count)

@@ -49,15 +49,32 @@ class VerificationResult:
         }
 
 
-_LINE_CONTINUATION_RE = re.compile(r"[\\`]\r?\n[ \t]*")
+_LINE_CONTINUATION_RE = re.compile(r"\^\^|([\\`^])\r?\n[ \t]*")
 _PS_BACKTICK_SPLIT_RE = re.compile(r"(?<=[A-Za-z0-9_-])`(?=[A-Za-z0-9_-])")
+_BASH_IFS_RE = re.compile(r"\$\{IFS\}|\$IFS(?![A-Za-z0-9_])")
 _BASH_EMPTY_QUOTES_RE = re.compile(r"(?<=[A-Za-z0-9_/-])(?:''|\"\")(?=[A-Za-z0-9_/-])")
-_BASH_QUOTED_INNER_RE = re.compile(r"(?<=[A-Za-z0-9_/-])['\"]([A-Za-z0-9_-]{1,16})['\"](?=[A-Za-z0-9_/-])")
-_BASH_QUOTED_TAIL_RE = re.compile(r"(?<=[A-Za-z0-9_/-])['\"]([A-Za-z0-9_-]{1,16})['\"](?=\s|$|[;|&])")
-_BASH_QUOTED_HEAD_RE = re.compile(r"(?:(?<=^)|(?<=[\s;|&]))['\"]([A-Za-z0-9_-]{1,16})['\"](?=[A-Za-z0-9_/'\"-])")
+_BASH_QUOTED_INNER_RE = re.compile(r"(?<=[A-Za-z0-9_/-])(['\"])([A-Za-z0-9_-]{1,64})\1(?=[A-Za-z0-9_/-])")
+_BASH_QUOTED_TAIL_RE = re.compile(r"(?<=[A-Za-z0-9_/-])(['\"])([A-Za-z0-9_-]{1,64})\1(?=\s|$|[;|&])")
+_BASH_QUOTED_HEAD_RE = re.compile(r"(?:(?<=^)|(?<=[\s;|&]))(['\"])([A-Za-z0-9_-]{1,64})\1(?=[A-Za-z0-9_/'\"-])")
+_BASH_STANDALONE_CMD_QUOTE_RE = re.compile(
+    r"(^|[|;&][ \t]*)(['\"])([A-Za-z0-9_/-]{1,64})\2(?=\s|$|[;|&])",
+    re.MULTILINE,
+)
 _BASH_TOKEN_RE = re.compile(r"[^\s;|&]+")
+_WIN_PATH_SPAN_RE = re.compile(r"((?:(?<=^)|(?<=['\"=,]))(?:[A-Za-z]:\\|\\\\)[^\s'\";|&,]+)")
 _BASH_BACKSLASH_SPLIT_RE = re.compile(r"(?<=[A-Za-z0-9_-])\\(?=[A-Za-z0-9_-])")
+_CMD_CARET_RE = re.compile(r"\^(\^|[A-Za-z0-9_./:=&|<>()-])")
 _CODE_SPAN_RE = re.compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~|``[^`\n]+``|`[^`\n]+`)")
+_UNICODE_TAG_RE = re.compile(r"[\U000e0000-\U000e007f]")
+_BIDI_OVERRIDE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
+_HIDDEN_SMUGGLE_CHAR_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    r"\u00ad\u034f\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f"
+    r"\u2800\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
+)
+_MAX_QUOTE_UNWRAP_PASSES = 12
+_MAX_DEOBF_CHARS = 256_000
+_PY_GAP_RE = r"(?:\s|#[^\n]*){0,200}"
 
 # Dangerous literal or dynamic targets for Python/Node recursive delete helpers.
 _SCRIPT_DANGEROUS_TARGET_RE = (
@@ -117,8 +134,20 @@ _VERIFIER_RULES: tuple[tuple[str, str, str, str, re.Pattern[str]], ...] = (
         "destructive_command",
         "Recursive Python or Node.js deletion targeting root, home, wildcard, or variable path.",
         re.compile(
-            rf"(?:\bshutil\.rmtree\s*\(\s*{_SCRIPT_DANGEROUS_TARGET_RE}\s*(?:,|\))"
+            rf"(?:\bshutil\.rmtree\s*\({_PY_GAP_RE}{_SCRIPT_DANGEROUS_TARGET_RE}{_PY_GAP_RE}(?:,|\))"
+            rf"|\bshutil\.rmtree\s*\((?:[^()]{{0,160}},)?{_PY_GAP_RE}path{_PY_GAP_RE}={_PY_GAP_RE}{_SCRIPT_DANGEROUS_TARGET_RE}{_PY_GAP_RE}(?:,|\))"
             rf"|\b(?:fs\.(?:promises\.)?|fsPromises\.)?(?:rmSync|rmdirSync|rm)\s*\(\s*{_SCRIPT_DANGEROUS_TARGET_RE}\s*,\s*\{{[^\n\}}]{{0,120}}\brecursive\s*:\s*true\b)"
+        ),
+    ),
+    (
+        "destructive_find_delete",
+        "high",
+        "destructive_command",
+        "Recursive find deletion or exec rm command detected.",
+        re.compile(
+            r"(?i)\bfind\s+(?:/[^\s;|&]*|~(?:/[^\s;|&]*)?|\$\{?HOME\}?(?:/[^\s;|&]*)?|\.(?:/[^\s;|&]*)?)"
+            r"(?:[^\n;|&]{0,200}\s-delete\b"
+            r"|[^\n;|&]{0,200}\s-exec(?:dir)?\s+(?:/(?:usr/)?bin/)?rm\b[^\n;|&]{0,120}\s(?:-[a-z]*r[a-z]*\b|--recursive\b))"
         ),
     ),
     (
@@ -225,7 +254,9 @@ _VERIFIER_RULES: tuple[tuple[str, str, str, str, re.Pattern[str]], ...] = (
         "destructive_sql",
         "Destructive SQL statement (DROP, TRUNCATE, or unqualified DELETE).",
         re.compile(
-            r"(?im)\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA|VIEW)|TRUNCATE\s+TABLE)\b|"
+            r"(?im)\bDROP\s+(?:TABLE|DATABASE|SCHEMA|VIEW)\b|"
+            r"\bTRUNCATE\s+TABLE\b|"
+            r"\bTRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?[\"`\[]?[A-Za-z_][A-Za-z0-9_.\"`\[\]]*\s*(?:;|$|\s+(?:CASCADE|RESTRICT|RESTART|CONTINUE)\b)|"
             r"\bDELETE\s+FROM\s+[A-Za-z0-9_.\"`\[\]]+\s*(?:;|$|\s+WHERE\s+(?:1\s*=\s*1|true)\b)"
         ),
     ),
@@ -279,35 +310,78 @@ def _strip_em_dashes(text: str) -> str:
 
 
 def _deobfuscate_shell_commands(text: str) -> str:
-    """Create a secondary matching view collapsing PowerShell backticks and Bash quote/backslash splits."""
-    out = _PS_BACKTICK_SPLIT_RE.sub("", text)
-    for _ in range(4):
-        prev = out
-        out = _BASH_EMPTY_QUOTES_RE.sub("", out)
-        out = _BASH_QUOTED_INNER_RE.sub(r"\1", out)
-        out = _BASH_QUOTED_TAIL_RE.sub(r"\1", out)
-        out = _BASH_QUOTED_HEAD_RE.sub(r"\1", out)
-        if out == prev:
-            break
+    """Create a secondary matching view collapsing shell continuations, backticks, IFS, quotes, backslashes, and carets."""
+    out = _LINE_CONTINUATION_RE.sub(lambda m: "" if m.group(1) else "^^", text)
+    out = _PS_BACKTICK_SPLIT_RE.sub("", out)
+    out = _BASH_IFS_RE.sub(" ", out)
+
+    if len(out) <= _MAX_DEOBF_CHARS and ("'" in out or '"' in out):
+        for _ in range(_MAX_QUOTE_UNWRAP_PASSES):
+            prev = out
+            out = _BASH_EMPTY_QUOTES_RE.sub("", out)
+            out = _BASH_QUOTED_INNER_RE.sub(r"\2", out)
+            out = _BASH_QUOTED_TAIL_RE.sub(r"\2", out)
+            out = _BASH_QUOTED_HEAD_RE.sub(r"\2", out)
+            out = _BASH_STANDALONE_CMD_QUOTE_RE.sub(r"\1\3", out)
+            if out == prev:
+                break
 
     def _strip_bash_backslashes(match: re.Match[str]) -> str:
         tok = match.group(0)
-        # Preserve Windows drive paths (e.g. C:\temp) and UNC paths (\\server\share).
-        if ":\\" in tok or tok.startswith("\\\\"):
+        if "\\" not in tok:
             return tok
-        return _BASH_BACKSLASH_SPLIT_RE.sub("", tok)
+        parts = _WIN_PATH_SPAN_RE.split(tok)
+        for idx in range(0, len(parts), 2):
+            parts[idx] = _BASH_BACKSLASH_SPLIT_RE.sub("", parts[idx])
+        return "".join(parts)
 
     out = _BASH_TOKEN_RE.sub(_strip_bash_backslashes, out)
+    if "^" in out:
+        out = _CMD_CARET_RE.sub(lambda m: m.group(1), out)
     return out
 
 
 def _safe_excerpt(raw_fragment: str) -> str:
-    """Scrub credentials, PII, and em-dashes before including an excerpt in verification output."""
+    """Scrub credentials, PII, control/bidi chars, and em-dashes before including an excerpt."""
     scrubbed, _ = redact_secrets(raw_fragment.strip())
     scrubbed, _ = redact_pii_text(scrubbed)
+    scrubbed = _HIDDEN_SMUGGLE_CHAR_RE.sub("", scrubbed)
     scrubbed = _strip_em_dashes(scrubbed)
     single_line = " ".join(scrubbed.split())
     return single_line[:120]
+
+
+def _build_hidden_unicode_finding(raw_text: str, stripped_count: int) -> VerifierFinding:
+    """Build a safe finding describing stripped invisible, bidi, tag, or control characters."""
+    has_tags = bool(_UNICODE_TAG_RE.search(raw_text))
+    has_bidi = bool(_BIDI_OVERRIDE_RE.search(raw_text))
+    severity = "high" if (has_tags or has_bidi) else "medium"
+    labels: list[str] = []
+    if has_tags:
+        labels.append("unicode_tag")
+    if has_bidi:
+        labels.append("bidi_override")
+    if not labels:
+        labels.append("invisible_or_control")
+
+    codepoints: list[str] = []
+    for match in _HIDDEN_SMUGGLE_CHAR_RE.finditer(raw_text):
+        marker = f"U+{ord(match.group(0)):04X}"
+        if marker not in codepoints:
+            codepoints.append(marker)
+        if len(codepoints) >= 6:
+            break
+
+    detail = f"stripped={stripped_count} ({', '.join(labels)})"
+    if codepoints:
+        detail = f"{detail} [{', '.join(codepoints)}]"
+    return VerifierFinding(
+        rule_id="hidden_unicode_smuggling",
+        severity=severity,
+        category="obfuscation",
+        description="Hidden invisible, control, bidi override, or Unicode Tag characters stripped from output.",
+        excerpt=_safe_excerpt(detail),
+    )
 
 
 def verify_model_output(text: str) -> VerificationResult:
@@ -316,18 +390,22 @@ def verify_model_output(text: str) -> VerificationResult:
     if not text or not text.strip():
         return VerificationResult(safe=True, risk_level="none", findings=[], elapsed_ms=0)
 
-    normalized, _ = normalize_for_security_scan(text)
-    unwrapped = _LINE_CONTINUATION_RE.sub(" ", normalized)
-    deobfuscated = _deobfuscate_shell_commands(unwrapped)
+    normalized, stripped_count = normalize_for_security_scan(text)
+    unwrapped = _LINE_CONTINUATION_RE.sub(lambda m: " " if m.group(1) else "^^", normalized)
+    deobfuscated = _deobfuscate_shell_commands(normalized)
 
     scan_views: list[str] = [normalized]
-    if unwrapped != normalized:
-        scan_views.append(unwrapped)
     if deobfuscated not in scan_views:
         scan_views.append(deobfuscated)
+    if unwrapped not in scan_views:
+        scan_views.append(unwrapped)
 
     findings: list[VerifierFinding] = []
     seen_rules: set[str] = set()
+
+    if stripped_count > 0:
+        findings.append(_build_hidden_unicode_finding(text, stripped_count))
+        seen_rules.add("hidden_unicode_smuggling")
 
     for rule_id, severity, category, description, pattern in _VERIFIER_RULES:
         match = None

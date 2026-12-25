@@ -185,6 +185,23 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+_CONFUSABLE_XML_CAND_RE = re.compile(
+    r"(?:</[A-Za-z\u0370-\u052f][A-Za-z0-9_\u0370-\u052f-]{1,31}\s*>"
+    r"|(?<![A-Za-z0-9_])<[A-Za-z\u0370-\u052f][A-Za-z0-9_\u0370-\u052f-]{1,31}"
+    r"(?:\s+[A-Za-z_][\w:.-]*\s*=\s*(?:\"[^\"\n]{0,120}\"|'[^'\n]{0,120}'|[^\s\"'=<>`\n]{1,120})){0,6}\s*/?>)"
+)
+_CONFUSABLE_PIPE_CAND_RE = re.compile(r"<\|[A-Za-z0-9_\u0370-\u052f]{2,32}\|>")
+_CONFUSABLE_BRACKET_CAND_RE = re.compile(
+    r"(?:\[/?[A-Za-z\u0370-\u052f]{3,16}\]|<<\s*/?[A-Za-z\u0370-\u052f]{2,12}\s*>>)"
+)
+_CONFUSABLE_HEADER_CAND_RE = re.compile(
+    r"(?m)(?:^|\n)[ \t]*#{1,4}[ \t]*[A-Za-z\u0370-\u052f]{4,16}[ \t]*:"
+)
+_CONFUSABLE_SYS_TAG_CAND_RE = re.compile(
+    r"(?m)(?:^|\n)[ \t]*\[[A-Za-z\u0370-\u052f]{4,12}(?:[ \t]+[A-Za-z\u0370-\u052f]{4,12})?\][ \t]*:"
+)
+
+
 def _neutralize_template_delimiter(match: re.Match[str]) -> str:
     token = match.group(0)
     if "<" in token or ">" in token:
@@ -192,23 +209,91 @@ def _neutralize_template_delimiter(match: re.Match[str]) -> str:
     if "[" in token or "]" in token:
         return token.replace("[", "(").replace("]", ")")
     return re.sub(
-        r"(#{1,4}[ \t]*)(system|developer|assistant)([ \t]*:)",
+        r"(#{1,4}[ \t]*)([^\s:]+)([ \t]*:)",
         r"\1(\2)\3",
         token,
-        flags=re.IGNORECASE,
     )
+
+
+def _neutralize_confusable_xml(match: re.Match[str]) -> str:
+    token = match.group(0)
+    folded = _fold_confusables(token)
+    if folded == token:
+        return token
+    if _STRUCTURAL_TAG_RE.fullmatch(folded):
+        return token.replace("<", "[").replace(">", "]")
+    return token
+
+
+def _neutralize_confusable_delim(match: re.Match[str]) -> str:
+    token = match.group(0)
+    folded = _fold_confusables(token)
+    if folded == token:
+        return token
+    if _TEMPLATE_DELIMITER_RE.search(folded):
+        return _neutralize_template_delimiter(match)
+    return token
+
+
+def _neutralize_all_boundaries(text: str) -> tuple[str, int, int]:
+    """Neutralize ASCII and confusable/homoglyph structural tags and template delimiters."""
+    out, xml_count = _sub_counted(
+        text,
+        _STRUCTURAL_TAG_RE,
+        lambda m: m.group(0).replace("<", "[").replace(">", "]"),
+    )
+    out, conf_xml_count = _sub_counted(out, _CONFUSABLE_XML_CAND_RE, _neutralize_confusable_xml)
+    xml_count += conf_xml_count
+
+    out, delim_count = _sub_counted(out, _TEMPLATE_DELIMITER_RE, _neutralize_template_delimiter)
+    for cand_re in (
+        _CONFUSABLE_PIPE_CAND_RE,
+        _CONFUSABLE_BRACKET_CAND_RE,
+        _CONFUSABLE_HEADER_CAND_RE,
+        _CONFUSABLE_SYS_TAG_CAND_RE,
+    ):
+        out, extra = _sub_counted(out, cand_re, _neutralize_confusable_delim)
+        delim_count += extra
+    return out, xml_count, delim_count
+
+
+_SEPARATOR_SMUGGLE_RE = re.compile(r"[\u2028\u2029\u2800\u3164]+")
+_LINE_PARA_SEP_RE = re.compile(r"[\u2028\u2029]+")
+_BRAILLE_LINE_SEP_RE = re.compile(r"[\u2028\u2029\u2800]+")
+_HANGUL_LINE_SEP_RE = re.compile(r"[\u2028\u2029\u3164]+")
+
+
+def _build_separator_scan_views(raw_text: str) -> list[str]:
+    """Build normalized views treating invisible separators/fillers as spaces or empty."""
+    if not raw_text or not _SEPARATOR_SMUGGLE_RE.search(raw_text):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for pat in (_SEPARATOR_SMUGGLE_RE, _LINE_PARA_SEP_RE, _BRAILLE_LINE_SEP_RE, _HANGUL_LINE_SEP_RE):
+        spaced = pat.sub(" ", raw_text)
+        norm_spaced, _ = normalize_for_security_scan(spaced)
+        collapsed = re.sub(r"[ \t\r\n]+", " ", norm_spaced).strip()
+        for cand in (collapsed, _fold_confusables(collapsed)):
+            if cand and cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+    return out
 
 
 def _scan_injection_findings(text: str, *, raw_text: str = "") -> list[str]:
-    """Check raw, whitespace-collapsed, confusable/diacritic-folded, and nested-encoded views."""
+    """Check raw, whitespace-collapsed, confusable/diacritic-folded, separator-spaced, and nested-encoded views."""
     collapsed = re.sub(r"[ \t\r\n]+", " ", text).strip()
     folded_raw = _fold_confusables(text)
     folded_collapsed = _fold_confusables(collapsed)
-    views = (
-        (text, collapsed)
+    views_list: list[str] = (
+        [text, collapsed]
         if folded_raw == text and folded_collapsed == collapsed
-        else (text, collapsed, folded_raw, folded_collapsed)
+        else [text, collapsed, folded_raw, folded_collapsed]
     )
+    for sep_view in _build_separator_scan_views(raw_text):
+        if sep_view not in views_list:
+            views_list.append(sep_view)
+    views = tuple(views_list)
 
     findings: list[str] = []
     for label, pattern in _INJECTION_PATTERNS:
@@ -240,18 +325,9 @@ def _scan_injection_findings(text: str, *, raw_text: str = "") -> list[str]:
 
 
 def neutralize_structural_tags(text: str) -> tuple[str, int]:
-    """Escape structural XML boundary tags and ChatML delimiters without mangling normal code."""
+    """Escape structural XML boundary tags and ChatML delimiters (including homoglyph spoofs)."""
     normalized, _ = normalize_for_security_scan(text)
-    out, xml_count = _sub_counted(
-        normalized,
-        _STRUCTURAL_TAG_RE,
-        lambda m: m.group(0).replace("<", "[").replace(">", "]"),
-    )
-    out, delim_count = _sub_counted(
-        out,
-        _TEMPLATE_DELIMITER_RE,
-        _neutralize_template_delimiter,
-    )
+    out, xml_count, delim_count = _neutralize_all_boundaries(normalized)
     return out, xml_count + delim_count
 
 
@@ -313,16 +389,7 @@ def sanitize_untrusted_text(
         if not strict:
             out = _strip_hidden_snippets(out, hidden_snippets)
 
-    out, xml_escaped = _sub_counted(
-        out,
-        _STRUCTURAL_TAG_RE,
-        lambda m: m.group(0).replace("<", "[").replace(">", "]"),
-    )
-    out, delim_escaped = _sub_counted(
-        out,
-        _TEMPLATE_DELIMITER_RE,
-        _neutralize_template_delimiter,
-    )
+    out, xml_escaped, delim_escaped = _neutralize_all_boundaries(out)
     if xml_escaped and "xml_boundary_escape" not in findings:
         findings.append("xml_boundary_escape")
     if delim_escaped and "template_delimiter_spoof" not in findings:

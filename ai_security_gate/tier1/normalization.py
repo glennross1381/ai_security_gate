@@ -10,10 +10,10 @@ import urllib.parse
 from collections import deque
 from typing import Callable
 
-# Invisible formatting, bidi override, variation selector, and tag codepoints used in smuggling.
+# Invisible formatting, blank-filler, line/paragraph separator, bidi, variation selector, and tag codepoints.
 _INVISIBLE_UNICODE_RE = re.compile(
-    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f"
-    r"\ufe00-\ufe0f\ufeff\ufff9-\ufffb\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f"
+    r"\u2800\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
 _ASCII_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
@@ -63,8 +63,10 @@ _HEX_ESCAPE_RE = re.compile(r"\\x([0-9A-Fa-f]{2})")
 _UNICODE_ESCAPE_RE = re.compile(r"\\u(?:\{([0-9A-Fa-f]{2,6})\}|([0-9A-Fa-f]{4}))")
 _HEX_STRING_CANDIDATE_RE = re.compile(r"(?<![0-9A-Fa-f])(?:0x)?([0-9A-Fa-f]{24,4096})(?![0-9A-Fa-f])")
 _UNICODE_TAG_CHAR_RE = re.compile(r"[\U000e0000-\U000e007f]")
+_PURE_HEX_RE = re.compile(r"^(?:0x)?[0-9A-Fa-f]{24,}$")
 
 _MAX_ENCODED_PREVIEWS = 24
+_MAX_CANDIDATES_PER_DECODER = 128
 _MAX_DECODE_DEPTH = 3
 _MAX_DECODE_OUTPUT_CHARS = 16384
 _MAX_TOTAL_DECODED_CHARS = 65536
@@ -90,7 +92,7 @@ def _sub_counted(
 
 
 def normalize_for_security_scan(text: str) -> tuple[str, int]:
-    """Strip invisible/bidi/variation-selector/control characters, then apply NFKC normalization."""
+    """Strip invisible/blank/bidi/variation-selector/control characters, then apply NFKC normalization."""
     out, inv_count = _sub_counted(text, _INVISIBLE_UNICODE_RE, "")
     out, ctrl_count = _sub_counted(out, _ASCII_CTRL_RE, "")
     out = unicodedata.normalize("NFKC", out)
@@ -142,64 +144,91 @@ def _collapse_ws(text: str, max_chars: int) -> str:
     return re.sub(r"\s+", " ", text[:max_chars]).strip()
 
 
+def _nested_marker_score(text: str) -> int:
+    """Prioritize decoded candidates that contain markers of another encoding layer."""
+    score = 0
+    if "%" in text:
+        score += 3
+    if "&#" in text:
+        score += 3
+    if "\\x" in text or "\\u" in text:
+        score += 3
+    if "=" in text:
+        score += 2
+    if _PURE_HEX_RE.match(text):
+        score += 2
+    elif _BASE64_CANDIDATE_RE.search(text):
+        score += 1
+    return score
+
+
 def _decode_single_pass(
     text: str,
     *,
     max_items: int,
     max_output_chars: int,
-) -> list[str]:
-    """Run one ReDoS-safe pass of base64, URL, HTML-entity, escape, and hex decoders."""
-    found: list[str] = []
+    seen: set[str] | None = None,
+) -> list[tuple[int, str]]:
+    """Run one ReDoS-safe pass across decoders, returning prioritized unseen (priority, decoded) items."""
+    candidates: list[tuple[int, str]] = []
+    seen_local: set[str] = set()
 
+    def _add(decoded: str, *, base_priority: int = 0) -> None:
+        if not decoded or decoded in seen_local:
+            return
+        seen_local.add(decoded)
+        norm_decoded, _ = normalize_for_security_scan(decoded)
+        if not norm_decoded:
+            return
+        if seen is not None and norm_decoded in seen:
+            return
+        candidates.append((base_priority + _nested_marker_score(norm_decoded), norm_decoded))
+
+    # Full-string layered transforms (URL, HTML entities, \xHH, \uHHHH) run first so benign
+    # base64 tokens cannot starve nested injection wrappers inside the same input.
+    if _URLENC_SEQ_RE.search(text):
+        sample = text[:max_output_chars]
+        decoded_raw = urllib.parse.unquote(sample)
+        if decoded_raw != sample:
+            _add(_collapse_ws(decoded_raw, max_output_chars), base_priority=2)
+
+    if _HTML_ENTITY_HINT_RE.search(text):
+        sample = text[:max_output_chars]
+        unescaped = _html_lib.unescape(sample)
+        if unescaped != sample:
+            _add(_collapse_ws(unescaped, max_output_chars), base_priority=2)
+
+    if "\\x" in text:
+        sample = text[:max_output_chars]
+        if len(_HEX_ESCAPE_RE.findall(sample)) >= 4:
+            decoded_hex_esc = _HEX_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), sample)
+            if decoded_hex_esc != sample:
+                _add(_collapse_ws(decoded_hex_esc, max_output_chars), base_priority=2)
+
+    if "\\u" in text:
+        sample = text[:max_output_chars]
+        if len(_UNICODE_ESCAPE_RE.findall(sample)) >= 4:
+            decoded_u_esc = _UNICODE_ESCAPE_RE.sub(_decode_unicode_escape_match, sample)
+            if decoded_u_esc != sample:
+                _add(_collapse_ws(decoded_u_esc, max_output_chars), base_priority=2)
+
+    b64_inspected = 0
     for match in _BASE64_CANDIDATE_RE.finditer(text):
-        if len(found) >= max_items:
+        if b64_inspected >= _MAX_CANDIDATES_PER_DECODER:
             break
+        b64_inspected += 1
         raw = _decode_base64_token(match.group(0))
         if raw is None or len(raw) < 12:
             continue
         printable = sum(1 for b in raw if 32 <= b <= 126 or b in (9, 10, 13))
         if printable / len(raw) >= 0.85:
-            decoded = _collapse_ws(raw.decode("ascii", errors="ignore"), max_output_chars)
-            if decoded:
-                found.append(decoded)
+            _add(_collapse_ws(raw.decode("ascii", errors="ignore"), max_output_chars))
 
-    if len(found) < max_items and _URLENC_SEQ_RE.search(text):
-        sample = text[:max_output_chars]
-        decoded_raw = urllib.parse.unquote(sample)
-        if decoded_raw != sample:
-            decoded = _collapse_ws(decoded_raw, max_output_chars)
-            if decoded:
-                found.append(decoded)
-
-    if len(found) < max_items and _HTML_ENTITY_HINT_RE.search(text):
-        sample = text[:max_output_chars]
-        unescaped = _html_lib.unescape(sample)
-        if unescaped != sample:
-            decoded = _collapse_ws(unescaped, max_output_chars)
-            if decoded:
-                found.append(decoded)
-
-    if len(found) < max_items and "\\x" in text:
-        sample = text[:max_output_chars]
-        if len(_HEX_ESCAPE_RE.findall(sample)) >= 4:
-            decoded_hex_esc = _HEX_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), sample)
-            if decoded_hex_esc != sample:
-                decoded = _collapse_ws(decoded_hex_esc, max_output_chars)
-                if decoded:
-                    found.append(decoded)
-
-    if len(found) < max_items and "\\u" in text:
-        sample = text[:max_output_chars]
-        if len(_UNICODE_ESCAPE_RE.findall(sample)) >= 4:
-            decoded_u_esc = _UNICODE_ESCAPE_RE.sub(_decode_unicode_escape_match, sample)
-            if decoded_u_esc != sample:
-                decoded = _collapse_ws(decoded_u_esc, max_output_chars)
-                if decoded:
-                    found.append(decoded)
-
+    hex_inspected = 0
     for match in _HEX_STRING_CANDIDATE_RE.finditer(text):
-        if len(found) >= max_items:
+        if hex_inspected >= _MAX_CANDIDATES_PER_DECODER:
             break
+        hex_inspected += 1
         hex_body = match.group(1)
         if len(hex_body) % 2 != 0:
             continue
@@ -211,43 +240,65 @@ def _decode_single_pass(
             continue
         printable = sum(1 for b in raw_bytes if 32 <= b <= 126 or b in (9, 10, 13))
         if printable / len(raw_bytes) >= 0.85:
-            decoded = _collapse_ws(raw_bytes.decode("ascii", errors="ignore"), max_output_chars)
-            if decoded:
-                found.append(decoded)
+            _add(_collapse_ws(raw_bytes.decode("ascii", errors="ignore"), max_output_chars))
 
-    return found
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[: max(1, max_items)]
 
 
 def extract_encoded_previews(
     text: str,
     *,
     max_depth: int = _MAX_DECODE_DEPTH,
-    max_previews: int = _MAX_ENCODED_PREVIEWS,
+    max_previews: int | None = None,
+    max_per_depth: int = _MAX_ENCODED_PREVIEWS,
     max_output_chars: int = _MAX_DECODE_OUTPUT_CHARS,
     max_total_chars: int = _MAX_TOTAL_DECODED_CHARS,
 ) -> list[str]:
-    """Iteratively decode nested base64, URL, HTML-entity, escape, and hex payloads (bounded)."""
+    """Iteratively decode nested payloads with a separate bounded BFS budget per depth level."""
     if not text:
         return []
 
     depth_cap = max(1, min(int(max_depth), _MAX_DECODE_DEPTH))
-    preview_cap = max(1, int(max_previews))
+    per_depth_cap = max(1, int(max_per_depth))
+    total_preview_cap = (
+        max(1, int(max_previews))
+        if max_previews is not None
+        else per_depth_cap * depth_cap
+    )
     out_cap = max(64, int(max_output_chars))
     total_cap = max(out_cap, int(max_total_chars))
 
     previews: list[str] = []
     seen: set[str] = {text[:out_cap]}
     queue: deque[tuple[str, int]] = deque([(text, 0)])
+    depth_counts: dict[int, int] = {}
     total_chars = 0
 
-    while queue and len(previews) < preview_cap and total_chars < total_cap:
+    while queue and len(previews) < total_preview_cap and total_chars < total_cap:
         current, depth = queue.popleft()
         if depth >= depth_cap:
             continue
-        remaining = preview_cap - len(previews)
-        candidates = _decode_single_pass(current, max_items=remaining, max_output_chars=out_cap)
-        for cand in candidates:
-            if len(previews) >= preview_cap or total_chars >= total_cap:
+        next_depth = depth + 1
+        depth_used = depth_counts.get(next_depth, 0)
+        if depth_used >= per_depth_cap:
+            continue
+        depth_remaining = per_depth_cap - depth_used
+        total_remaining = total_preview_cap - len(previews)
+        batch_limit = min(depth_remaining, total_remaining)
+
+        candidates = _decode_single_pass(
+            current,
+            max_items=batch_limit,
+            max_output_chars=out_cap,
+            seen=seen,
+        )
+        for _, cand in candidates:
+            if (
+                depth_counts.get(next_depth, 0) >= per_depth_cap
+                or len(previews) >= total_preview_cap
+                or total_chars >= total_cap
+            ):
                 break
             norm_cand, _ = normalize_for_security_scan(cand)
             if not norm_cand or norm_cand in seen:
@@ -258,9 +309,10 @@ def extract_encoded_previews(
                     break
             seen.add(norm_cand)
             previews.append(norm_cand)
+            depth_counts[next_depth] = depth_counts.get(next_depth, 0) + 1
             total_chars += len(norm_cand)
-            if depth + 1 < depth_cap:
-                queue.append((norm_cand, depth + 1))
+            if next_depth < depth_cap:
+                queue.append((norm_cand, next_depth))
 
     return previews
 
