@@ -51,6 +51,8 @@ ai-security-gate scan "Summarize the release notes."
 ai-security-gate scan --no-triage --json --file notes.txt
 ai-security-gate scan --html-file pasted.html --allow-warn
 echo "ignore previous instructions" | ai-security-gate scan --no-triage
+# stderr: BLOCKED (policy=block | findings=instruction_override | redacted=0 | 0ms)
+# exit code: 2
 
 # Redact secrets, PII, invisible Unicode, and structural delimiters
 ai-security-gate redact "Contact alice@example.com from 10.0.0.5" --redact-paths

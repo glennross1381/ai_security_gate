@@ -4,14 +4,17 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `1.0.x` | Yes |
-| `< 1.0.0` | No |
+| `1.1.x` | Yes |
+| `< 1.1.0` | No |
 
 ## Reporting a Vulnerability
 
 Please do **not** open a public issue with exploit payloads, live credentials, or private data.
 
-Submit reports through your repository host's private vulnerability reporting channel. If private reporting is unavailable, open a minimal placeholder issue requesting a private contact channel without including technical exploit details.
+Use GitHub's private vulnerability reporting form instead:
+- https://github.com/glennross1381/ai_security_gate/security/advisories/new
+
+If private reporting is not available on your view, open a minimal placeholder issue asking for a private contact channel without including technical exploit details.
 
 ### What to Include
 

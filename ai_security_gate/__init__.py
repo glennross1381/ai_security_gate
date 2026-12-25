@@ -34,7 +34,7 @@ from .tier1_regex import (
 from .tier2_local_llm import TriageResult, triage_untrusted_data
 from .tier3_verifier import VerificationResult, VerifierFinding, verify_model_output
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "__version__",
