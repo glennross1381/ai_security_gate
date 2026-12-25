@@ -16,10 +16,13 @@ Before opening a pull request, run the same checks enforced by `.github/workflow
 
 ```bash
 # Syntax check
-python -m compileall -q ai_security_gate tests
+python -m compileall -q ai_security_gate tests eval
 
-# Full unit and security test suite (42 tests)
+# Full unit and security test suite (46 tests; 1 opt-in live SLM test skipped unless RUN_LIVE_SLM_TESTS=1)
 python -W default -m unittest discover -s tests -v
+
+# Synthetic evaluation benchmark (167 cases)
+python eval/benchmark.py
 
 # CLI smoke checks
 ai-security-gate --version
