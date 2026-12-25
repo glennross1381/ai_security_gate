@@ -139,6 +139,10 @@ Supported environment variables:
 
 Optional `config.local.json` in the repository root is deep-merged only during default config discovery (skipped when `AI_SECURITY_GATE_CONFIG` is explicitly set). Blank, missing, or malformed `AI_SECURITY_GATE_CONFIG`, malformed `config.json`, or malformed `config.local.json` raise `ValueError` (failing closed with CLI exit code `1` on stderr). `llm.lan_api_key_env` is allowlisted to non-sensitive key/token env var names. `doctor` scrubs any `user:pass@` userinfo from displayed URLs.
 
+## Shared-Service Deployment Note
+
+`ai-security-gate` is a local library and CLI whose Tier 2 SLM triage runs synchronously per call with no built-in worker queue, rate limiter, or semantic token-budget manager. If you wrap it as a shared or multi-user service, place a bounded worker pool or request queue in front of Tier 2 SLM calls and enforce request rate limiting and token budgets at the service boundary so the core library stays small and simple.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
