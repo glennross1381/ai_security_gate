@@ -1,5 +1,25 @@
 # ai-security-gate
 
+[![CI](https://github.com/glennross1381/ai_security_gate/actions/workflows/ci.yml/badge.svg)](https://github.com/glennross1381/ai_security_gate/actions/workflows/ci.yml)
+
+## In Plain English
+
+**What is this?**  
+Think of `ai-security-gate` as a lightweight safety checkpoint that sits between untrusted text and AI tools (or between an AI's suggested command and your computer). It runs locally with no cloud account, no subscription, and no extra packages to install.
+
+**What does it do?**
+- **Protects private details before you send text to AI:** Automatically hides passwords, API keys, emails, phone numbers, US Social Security numbers, credit card numbers, and bank routing/account numbers so sensitive info doesn't leak by accident.
+- **Catches hidden trick instructions:** Spots sneaky instructions disguised inside copied web pages, logs, strange invisible characters, or encoded text that try to steer an AI off track.
+- **Double-checks AI suggestions before you run them:** Scans AI-generated commands and replies for risky actions like deleting folders, wiping databases, running untrusted web scripts, or printing leaked secrets.
+- **Keeps a privacy-safe record:** Optionally logs counts and security decisions to your local machine without ever saving the raw text or passwords.
+
+**Who is it for?**
+- **Developers and app builders** who want a drop-in safety layer in front of AI chats, agents, or log-analysis tools without pulling in heavy dependencies.
+- **Security and IT teams** who want to inspect pasted text, emails, or suggested terminal commands in automated scripts or CI pipelines.
+- **Privacy-conscious AI users** who want to scrub sensitive data locally before sharing notes or error logs with an AI assistant.
+
+---
+
 Standalone, zero-dependency Python 3.10+ library and CLI implementing a 3-tier AI security pipeline:
 
 - **Tier 1 (`tier1_regex.py`):** Deterministic Unicode/bidi/variation-selector stripping, NFKC normalization, ReDoS-safe secret/DSN/PII redaction (emails, phone numbers, US SSNs, Luhn-checked credit cards, US ABA/labeled bank routing numbers, and labeled bank account numbers), optional user-path/IPv4 redaction, confusable/homoglyph and 8-language prompt-injection detection, encoded-payload inspection (base64, URL, HTML entity, `\xHH`, `\uHHHH`, continuous hex, Unicode Tag codepoints), HTML/CF_HTML hidden-text detection (`inspect_html_hidden_text`), and XML/ChatML/Llama-3 boundary neutralization.
