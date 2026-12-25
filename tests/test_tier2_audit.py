@@ -149,18 +149,45 @@ class ConfigTests(unittest.TestCase):
                     explicit_cfg = load_config()
                 self.assertEqual(explicit_cfg["security"]["injection_policy"], "block")
 
-            # Malformed default config.local.json must fail closed (block + allow_remote_http=False).
+            # Malformed or non-dict default config.local.json must raise ValueError (fail closed).
             fake_default = Path(tmp) / "default_missing.json"
             fake_local.write_text("{broken json", encoding="utf-8")
             with (
                 mock.patch("ai_security_gate.config.DEFAULT_CONFIG_PATH", fake_default),
                 mock.patch("ai_security_gate.config.LOCAL_OVERRIDE_PATH", fake_local),
                 mock.patch.dict(os.environ, {"AI_SECURITY_GATE_CONFIG": ""}, clear=False),
+            ):
+                with self.assertRaises(ValueError):
+                    load_config()
+
+            fake_local.write_text('["not", "a", "dict"]', encoding="utf-8")
+            with (
+                mock.patch("ai_security_gate.config.DEFAULT_CONFIG_PATH", fake_default),
+                mock.patch("ai_security_gate.config.LOCAL_OVERRIDE_PATH", fake_local),
+                mock.patch.dict(os.environ, {"AI_SECURITY_GATE_CONFIG": ""}, clear=False),
+            ):
+                with self.assertRaises(ValueError):
+                    load_config()
+
+            # Valid explicit AI_SECURITY_GATE_CONFIG ignores malformed repo-root config.local.json.
+            with (
+                mock.patch("ai_security_gate.config.LOCAL_OVERRIDE_PATH", fake_local),
+                mock.patch.dict(os.environ, {"AI_SECURITY_GATE_CONFIG": str(cfg_path)}, clear=False),
                 mock.patch("sys.stderr"),
             ):
-                fc_cfg = load_config()
-                self.assertEqual(fc_cfg["security"]["injection_policy"], "block")
-                self.assertFalse(fc_cfg["llm"]["allow_remote_http"])
+                self.assertEqual(load_config()["security"]["injection_policy"], "block")
+
+            # Whitespace-only or missing explicit AI_SECURITY_GATE_CONFIG raises ValueError.
+            with (
+                mock.patch.dict(os.environ, {"AI_SECURITY_GATE_CONFIG": "   "}, clear=False),
+                self.assertRaises(ValueError),
+            ):
+                load_config()
+            with (
+                mock.patch.dict(os.environ, {"AI_SECURITY_GATE_CONFIG": str(Path(tmp) / "missing.json")}, clear=False),
+                self.assertRaises(ValueError),
+            ):
+                load_config()
             _ = LOCAL_OVERRIDE_PATH
 
 
@@ -903,6 +930,37 @@ class AuditLoggerTests(unittest.TestCase):
                 self.assertFalse(record_security_event("verify", {"safe": True}, bad_cfg))
                 self.assertFalse(record_security_event("verify", {"safe": True}, bad_cfg))
             self.assertEqual(err_audit.getvalue().count("[audit]"), 1)
+            # Directory audit path must not leave a stray sidecar lock file behind.
+            self.assertFalse((Path(tmp).with_name(f"{Path(tmp).name}.lock")).exists())
+
+            # Real cross-process concurrency with rotation protected by sidecar .lock file.
+            mp_log = Path(tmp) / "mp_audit.jsonl"
+            worker_code = (
+                "import sys; "
+                f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r}); "
+                "from ai_security_gate.audit import record_security_event; "
+                "cfg = {'security': {'audit_log_enabled': True, "
+                f"'audit_log_path': {str(mp_log)!r}, "
+                "'audit_log_max_bytes': 1200, 'audit_log_backup_count': 12}}; "
+                "pid = int(sys.argv[1]); "
+                "assert all(record_security_event('scan', {'pid': pid, 'seq': i}, cfg) for i in range(25))"
+            )
+            procs = [
+                subprocess.Popen([sys.executable, "-c", worker_code, str(pid)])
+                for pid in range(4)
+            ]
+            for proc in procs:
+                self.assertEqual(proc.wait(timeout=20), 0)
+            self.assertTrue(mp_log.with_name("mp_audit.jsonl.lock").exists())
+            seen_pairs: set[tuple[int, int]] = set()
+            for candidate in sorted(Path(tmp).glob("mp_audit.jsonl*")):
+                if candidate.name.endswith(".lock"):
+                    continue
+                for line in candidate.read_text(encoding="utf-8").splitlines():
+                    if line.strip():
+                        obj = json.loads(line)
+                        seen_pairs.add((obj["pid"], obj["seq"]))
+            self.assertEqual(len(seen_pairs), 100)
 
     def test_owner_only_acl_create_rotation_windows_and_posix(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -915,13 +973,17 @@ class AuditLoggerTests(unittest.TestCase):
                     "audit_log_backup_count": 2,
                 }
             }
+            expected_create_calls = 2 if os.name == "nt" else 1
             with mock.patch("ai_security_gate.audit._restrict_file_permissions") as mock_acl:
                 self.assertTrue(record_security_event("scan", {"seq": 1}, cfg))
-                self.assertEqual(mock_acl.call_count, 1)
-                self.assertEqual(mock_acl.call_args[0][0], audit_file)
+                self.assertEqual(mock_acl.call_count, expected_create_calls)
+                restricted_init = [c.args[0] for c in mock_acl.call_args_list]
+                self.assertIn(audit_file, restricted_init)
+                if os.name == "nt":
+                    self.assertIn(audit_file.with_name("acl_audit.jsonl.lock"), restricted_init)
                 self.assertTrue(record_security_event("scan", {"seq": 2}, cfg))
                 self.assertTrue(record_security_event("scan", {"seq": 3}, cfg))
-                self.assertEqual(mock_acl.call_count, 1)
+                self.assertEqual(mock_acl.call_count, expected_create_calls)
 
             rot_file = Path(tmp) / "acl_rot.jsonl"
             rot_cfg = {
@@ -934,7 +996,7 @@ class AuditLoggerTests(unittest.TestCase):
             }
             with mock.patch("ai_security_gate.audit._restrict_file_permissions") as mock_rot_acl:
                 self.assertTrue(record_security_event("scan", {"seq": 1}, rot_cfg))
-                self.assertEqual(mock_rot_acl.call_count, 1)
+                self.assertEqual(mock_rot_acl.call_count, expected_create_calls)
                 self.assertTrue(record_security_event("scan", {"seq": 2}, rot_cfg))
                 restricted_paths = [c.args[0] for c in mock_rot_acl.call_args_list]
                 self.assertIn(rot_file, restricted_paths)

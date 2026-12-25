@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import getpass
 import json
 import os
@@ -9,12 +10,18 @@ import stat
 import subprocess
 import sys
 import threading
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .config import PROJECT_ROOT
 from .tier1_regex import redact_pii_text, redact_secrets
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 _AUDIT_LOCK = threading.Lock()
 _WARNED_GIT_AUDIT_PATHS: set[Path] = set()
@@ -233,13 +240,73 @@ def _restrict_file_permissions(path: Path, *, fd: int | None = None) -> None:
         return
 
 
+@contextlib.contextmanager
+def _cross_process_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive advisory lock on a sidecar file across processes."""
+    if os.name == "nt":
+        is_new_lock = not lock_path.exists()
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        locked = False
+        try:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\x00")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            locked = True
+            if is_new_lock:
+                _restrict_file_permissions(lock_path)
+            yield
+        finally:
+            if locked:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | nofollow, 0o600)
+    locked = False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Audit lock path is not a regular file.")
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _rotate_if_needed(log_path: Path, max_bytes: int, backup_count: int) -> bool:
-    """Rotate audit JSONL file when it reaches max_bytes (best-effort, non-throwing)."""
-    if max_bytes <= 0 or not log_path.exists():
+    """Rotate audit JSONL file when it reaches max_bytes (caller holds thread + process locks)."""
+    if max_bytes <= 0:
         return False
     try:
-        if log_path.stat().st_size < max_bytes:
-            return False
+        # Re-stat under lock so concurrent processes never rotate back-to-back.
+        st = log_path.stat()
+    except OSError:
+        return False
+    if st.st_size < max_bytes:
+        return False
+    try:
         if backup_count <= 0:
             log_path.unlink(missing_ok=True)
             return True
@@ -325,17 +392,21 @@ def record_security_event(
 
     try:
         line = json.dumps(entry, ensure_ascii=True) + "\n"
+        lock_path = log_path.with_name(f"{log_path.name}.lock")
         with _AUDIT_LOCK:
+            if log_path.exists() and log_path.is_dir():
+                raise PermissionError(f"Audit log path is a directory: {log_path}")
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            _rotate_if_needed(log_path, max_bytes, backup_count)
-            handle, is_new, fd = _open_audit_file_append(log_path)
-            with handle:
-                if is_new and fd is not None:
-                    _restrict_file_permissions(log_path, fd=fd)
-                handle.write(line)
-                handle.flush()
-            if is_new and fd is None:
-                _restrict_file_permissions(log_path)
+            with _cross_process_lock(lock_path):
+                _rotate_if_needed(log_path, max_bytes, backup_count)
+                handle, is_new, fd = _open_audit_file_append(log_path)
+                with handle:
+                    if is_new and fd is not None:
+                        _restrict_file_permissions(log_path, fd=fd)
+                    handle.write(line)
+                    handle.flush()
+                if is_new and fd is None:
+                    _restrict_file_permissions(log_path)
         return True
     except (OSError, TypeError, ValueError) as exc:
         _warn_audit_error_once(exc)

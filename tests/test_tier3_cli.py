@@ -593,33 +593,47 @@ class CliEndToEndTests(unittest.TestCase):
         self.assertTrue(json.loads(out_json.getvalue())["blocked"] is False)
         self.assertIn("audit", err_audit.getvalue().lower())
 
-        # doctor scrubs userinfo from lan_url and reports fail-closed malformed local config.
-        fake_local = self.tmp_dir / "config.local.json"
-        fake_local.write_text("{broken", encoding="utf-8")
-        fake_default = self.tmp_dir / "default_missing.json"
+        # doctor scrubs userinfo from lan_url on a valid config.
         out_doc = io.StringIO()
         with (
             mock.patch.dict(
                 os.environ,
-                {
-                    "AI_SECURITY_GATE_CONFIG": "",
-                    "LAN_LLM_URL": "https://alice:SuperPass@lan.example.invalid/v1",
-                },
+                {"LAN_LLM_URL": "https://alice:SuperPass@lan.example.invalid/v1"},
                 clear=False,
             ),
-            mock.patch("ai_security_gate.config.DEFAULT_CONFIG_PATH", fake_default),
-            mock.patch("ai_security_gate.config.LOCAL_OVERRIDE_PATH", fake_local),
             mock.patch("ai_security_gate.cli.probe_lmstudio", return_value=None),
             mock.patch("ai_security_gate.cli.probe_ollama", return_value=None),
             mock.patch("ai_security_gate.cli.probe_lan_lmstudio", return_value=None),
-            mock.patch("sys.stderr"),
             redirect_stdout(out_doc),
         ):
             self.assertEqual(cli_main(["doctor"]), 0)
         doc_text = out_doc.getvalue()
         self.assertNotIn("SuperPass", doc_text)
         self.assertIn("[REDACTED]@lan.example.invalid", doc_text)
-        self.assertIn("fail-closed", doc_text.lower())
+
+        # Malformed or non-dict config.local.json fails closed (exit 1, empty stdout, Error: on stderr) across all commands.
+        fake_local = self.tmp_dir / "config.local.json"
+        fake_default = self.tmp_dir / "default_missing.json"
+        for bad_body in ("{broken", '["not-a-dict"]'):
+            fake_local.write_text(bad_body, encoding="utf-8")
+            for argv in (
+                ["scan", "--no-triage", "--json", "hello"],
+                ["redact", "--json", "hello"],
+                ["verify", "--json", "git status"],
+                ["doctor"],
+            ):
+                cmd_out = io.StringIO()
+                cmd_err = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"AI_SECURITY_GATE_CONFIG": ""}, clear=False),
+                    mock.patch("ai_security_gate.config.DEFAULT_CONFIG_PATH", fake_default),
+                    mock.patch("ai_security_gate.config.LOCAL_OVERRIDE_PATH", fake_local),
+                    redirect_stdout(cmd_out),
+                    redirect_stderr(cmd_err),
+                ):
+                    self.assertEqual(cli_main(argv), 1, f"Expected exit 1 for {argv} with {bad_body}")
+                self.assertEqual(cmd_out.getvalue(), "", f"Expected empty stdout for {argv}")
+                self.assertIn("Error:", cmd_err.getvalue())
 
 
 if __name__ == "__main__":

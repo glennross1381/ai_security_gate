@@ -88,8 +88,11 @@ def _resolve_primary_config_path(config_path: Path | None = None) -> tuple[Path,
     """Return (path, from_env, explicitly_specified) for the base config file."""
     if config_path is not None:
         return Path(config_path), False, True
-    env_cfg = os.environ.get("AI_SECURITY_GATE_CONFIG", "").strip()
-    if env_cfg:
+    raw_env_cfg = os.environ.get("AI_SECURITY_GATE_CONFIG", "")
+    if raw_env_cfg:
+        env_cfg = raw_env_cfg.strip()
+        if not env_cfg:
+            raise ValueError("AI_SECURITY_GATE_CONFIG is set but blank.")
         return Path(env_cfg), True, True
     return DEFAULT_CONFIG_PATH, False, False
 
@@ -331,18 +334,15 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
         data = _deep_merge(data, file_data)
 
     warnings: list[str] = []
-    local_override_failed = False
 
     if not explicit and LOCAL_OVERRIDE_PATH.exists():
         try:
             local_data = _read_json_object(LOCAL_OVERRIDE_PATH)
-            data = _deep_merge(data, local_data)
         except (OSError, json.JSONDecodeError, ValueError) as exc:
-            local_override_failed = True
-            warnings.append(
-                f"Malformed local override {LOCAL_OVERRIDE_PATH}: {exc}; "
-                "failing closed (injection_policy='block', allow_remote_http=False)."
-            )
+            raise ValueError(
+                f"Failed to load local configuration override from {LOCAL_OVERRIDE_PATH}: {exc}"
+            ) from exc
+        data = _deep_merge(data, local_data)
 
     env_lan = os.environ.get("LAN_LLM_URL", "").strip()
     if env_lan:
@@ -351,9 +351,6 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
         data["llm"]["lan_lmstudio_url"] = env_lan
 
     _normalize_config(data, warnings=warnings)
-    if local_override_failed:
-        data["security"]["injection_policy"] = "block"
-        data["llm"]["allow_remote_http"] = False
     for note in warnings:
         print(f"[config] {note}", file=sys.stderr)
 
