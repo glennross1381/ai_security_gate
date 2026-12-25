@@ -13,10 +13,12 @@ from .html_smuggling import (
     inspect_html_hidden_text,
 )
 from .normalization import (
+    MAX_INPUT_BYTES,
     _UNICODE_TAG_CHAR_RE,
     _decode_unicode_tags,
     _fold_confusables,
     _sub_counted,
+    check_input_size,
     extract_encoded_previews,
     normalize_for_security_scan,
 )
@@ -339,9 +341,13 @@ def sanitize_untrusted_text(
     redact_paths: bool = False,
     strict: bool = False,
     html_context: str | None = None,
+    max_input_bytes: int | None = MAX_INPUT_BYTES,
 ) -> Tier1Result:
     """Run Tier 1 Unicode cleanup, HTML hidden-text scan, secret/PII scrubbing, and injection checks."""
     started = time.perf_counter()
+    check_input_size(text or "", max_input_bytes, label="input", error_cls=SecurityGateError)
+    if html_context is not None:
+        check_input_size(html_context, max_input_bytes, label="html_context", error_cls=SecurityGateError)
     if not text and not html_context:
         return Tier1Result(sanitized_text="")
 

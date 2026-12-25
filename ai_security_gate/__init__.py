@@ -18,8 +18,10 @@ from .llm_backend import (
     validate_llm_endpoint,
 )
 from .tier1_regex import (
+    MAX_INPUT_BYTES,
     SecurityGateError,
     Tier1Result,
+    check_input_size,
     extract_encoded_previews,
     inspect_html_hidden_text,
     neutralize_structural_tags,
@@ -37,11 +39,13 @@ __version__ = "1.0.0"
 __all__ = [
     "__version__",
     "DEFAULT_CONFIG",
+    "MAX_INPUT_BYTES",
     "SecurityGateError",
     "Tier1Result",
     "TriageResult",
     "VerificationResult",
     "VerifierFinding",
+    "check_input_size",
     "default_audit_log_path",
     "extract_encoded_previews",
     "get_lan_bearer_token",

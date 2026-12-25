@@ -7,7 +7,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from .tier1_regex import normalize_for_security_scan, redact_pii_text, redact_secrets
+from .tier1_regex import (
+    MAX_INPUT_BYTES,
+    check_input_size,
+    normalize_for_security_scan,
+    redact_pii_text,
+    redact_secrets,
+)
 
 
 @dataclass
@@ -309,22 +315,46 @@ def _strip_em_dashes(text: str) -> str:
     return "".join(parts)
 
 
-def _deobfuscate_shell_commands(text: str) -> str:
-    """Create a secondary matching view collapsing shell continuations, backticks, IFS, quotes, backslashes, and carets."""
-    out = _LINE_CONTINUATION_RE.sub(lambda m: "" if m.group(1) else "^^", text)
+def _unwrap_bash_quotes_once(src: str) -> str:
+    """Apply one bounded pass of Bash empty/inner/tail/head/standalone quote unwrapping."""
+    nxt = _BASH_EMPTY_QUOTES_RE.sub("", src)
+    nxt = _BASH_QUOTED_INNER_RE.sub(r"\2", nxt)
+    nxt = _BASH_QUOTED_TAIL_RE.sub(r"\2", nxt)
+    nxt = _BASH_QUOTED_HEAD_RE.sub(r"\2", nxt)
+    nxt = _BASH_STANDALONE_CMD_QUOTE_RE.sub(r"\1\3", nxt)
+    return nxt
+
+
+def _deobfuscate_shell_commands_with_meta(text: str) -> tuple[str, bool, str]:
+    """Build a bounded de-obfuscated matching view and report whether safety caps triggered."""
+    truncated = False
+    reasons: list[str] = []
+
+    if len(text) > _MAX_DEOBF_CHARS:
+        truncated = True
+        reasons.append(f"size_cap={_MAX_DEOBF_CHARS} (input_chars={len(text)})")
+        out = text[:_MAX_DEOBF_CHARS]
+    else:
+        out = text
+
+    out = _LINE_CONTINUATION_RE.sub(lambda m: "" if m.group(1) else "^^", out)
     out = _PS_BACKTICK_SPLIT_RE.sub("", out)
     out = _BASH_IFS_RE.sub(" ", out)
+    if len(out) > _MAX_DEOBF_CHARS:
+        truncated = True
+        reasons.append(f"size_cap={_MAX_DEOBF_CHARS}")
+        out = out[:_MAX_DEOBF_CHARS]
 
-    if len(out) <= _MAX_DEOBF_CHARS and ("'" in out or '"' in out):
+    if "'" in out or '"' in out:
         for _ in range(_MAX_QUOTE_UNWRAP_PASSES):
             prev = out
-            out = _BASH_EMPTY_QUOTES_RE.sub("", out)
-            out = _BASH_QUOTED_INNER_RE.sub(r"\2", out)
-            out = _BASH_QUOTED_TAIL_RE.sub(r"\2", out)
-            out = _BASH_QUOTED_HEAD_RE.sub(r"\2", out)
-            out = _BASH_STANDALONE_CMD_QUOTE_RE.sub(r"\1\3", out)
+            out = _unwrap_bash_quotes_once(out)
             if out == prev:
                 break
+        else:
+            if _unwrap_bash_quotes_once(out) != out:
+                truncated = True
+                reasons.append(f"quote_pass_cap={_MAX_QUOTE_UNWRAP_PASSES}")
 
     def _strip_bash_backslashes(match: re.Match[str]) -> str:
         tok = match.group(0)
@@ -338,6 +368,16 @@ def _deobfuscate_shell_commands(text: str) -> str:
     out = _BASH_TOKEN_RE.sub(_strip_bash_backslashes, out)
     if "^" in out:
         out = _CMD_CARET_RE.sub(lambda m: m.group(1), out)
+    if len(out) > _MAX_DEOBF_CHARS:
+        truncated = True
+        reasons.append(f"size_cap={_MAX_DEOBF_CHARS}")
+        out = out[:_MAX_DEOBF_CHARS]
+    return out, truncated, ", ".join(reasons)
+
+
+def _deobfuscate_shell_commands(text: str) -> str:
+    """Create a secondary matching view collapsing shell continuations, backticks, IFS, quotes, backslashes, and carets."""
+    out, _, _ = _deobfuscate_shell_commands_with_meta(text)
     return out
 
 
@@ -384,15 +424,20 @@ def _build_hidden_unicode_finding(raw_text: str, stripped_count: int) -> Verifie
     )
 
 
-def verify_model_output(text: str) -> VerificationResult:
+def verify_model_output(
+    text: str,
+    *,
+    max_input_bytes: int | None = MAX_INPUT_BYTES,
+) -> VerificationResult:
     """Inspect LLM output or suggested commands for dangerous operations and leaks."""
     started = time.perf_counter()
+    check_input_size(text or "", max_input_bytes, label="input", error_cls=ValueError)
     if not text or not text.strip():
         return VerificationResult(safe=True, risk_level="none", findings=[], elapsed_ms=0)
 
     normalized, stripped_count = normalize_for_security_scan(text)
     unwrapped = _LINE_CONTINUATION_RE.sub(lambda m: " " if m.group(1) else "^^", normalized)
-    deobfuscated = _deobfuscate_shell_commands(normalized)
+    deobfuscated, deobf_truncated, deobf_reason = _deobfuscate_shell_commands_with_meta(normalized)
 
     scan_views: list[str] = [normalized]
     if deobfuscated not in scan_views:
@@ -406,6 +451,21 @@ def verify_model_output(text: str) -> VerificationResult:
     if stripped_count > 0:
         findings.append(_build_hidden_unicode_finding(text, stripped_count))
         seen_rules.add("hidden_unicode_smuggling")
+
+    if deobf_truncated:
+        findings.append(
+            VerifierFinding(
+                rule_id="verifier_deobf_truncated",
+                severity="medium",
+                category="truncation",
+                description=(
+                    "Command de-obfuscation hit its safety size or pass limit; "
+                    "content past the cap was not fully inspected."
+                ),
+                excerpt=_safe_excerpt(deobf_reason or f"size_cap={_MAX_DEOBF_CHARS}"),
+            )
+        )
+        seen_rules.add("verifier_deobf_truncated")
 
     for rule_id, severity, category, description, pattern in _VERIFIER_RULES:
         match = None

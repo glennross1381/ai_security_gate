@@ -206,6 +206,44 @@ class Tier3VerifierTests(unittest.TestCase):
         self.assertEqual(res_tag.risk_level, "high")
         self.assertNotIn(chr(0xE0061), res_tag.findings[0].excerpt)
 
+    def test_verify_input_size_cap_and_deobf_truncation_fail_closed(self) -> None:
+        from ai_security_gate.tier1_regex import MAX_INPUT_BYTES
+
+        # Invalid max_input_bytes values raise ValueError.
+        for bad_cap in (0, -1, True, False, 1.5, "100"):
+            with self.assertRaises(ValueError):
+                verify_model_output("git status", max_input_bytes=bad_cap)  # type: ignore[arg-type]
+
+        # Exact 2 MiB passes size check; >2 MiB (ASCII and multi-byte UTF-8) raises ValueError.
+        with self.assertRaises(ValueError):
+            verify_model_output("a" * (MAX_INPUT_BYTES + 1))
+        with self.assertRaises(ValueError):
+            verify_model_output("\u00e9" * (MAX_INPUT_BYTES // 2 + 1))
+        with self.assertRaises(ValueError):
+            verify_model_output("123456", max_input_bytes=5)
+        self.assertTrue(verify_model_output("git status", max_input_bytes=None).safe)
+
+        # Exact 256,000 benign chars stays safe (no truncation finding).
+        exact_256k = "a" * 256_000
+        self.assertTrue(verify_model_output(exact_256k).safe)
+
+        # >256,000 chars with malicious command past cap fails closed with verifier_deobf_truncated.
+        padded_evil = ("a" * 260_000) + "\nrm -rf /"
+        res_trunc = verify_model_output(padded_evil)
+        self.assertFalse(res_trunc.safe)
+        self.assertIn(res_trunc.risk_level, ("medium", "high"))
+        self.assertIn("verifier_deobf_truncated", [f.rule_id for f in res_trunc.findings])
+
+        # Quote-unwrapping pass cap stopping early fails closed with verifier_deobf_truncated.
+        self.assertTrue(verify_model_output("git status 'ok'").safe)
+        with (
+            mock.patch("ai_security_gate.tier3_verifier._MAX_QUOTE_UNWRAP_PASSES", 2),
+            mock.patch("ai_security_gate.tier3_verifier._unwrap_bash_quotes_once", side_effect=lambda s: s + "x"),
+        ):
+            res_pass_cap = verify_model_output("echo 'pending'")
+        self.assertFalse(res_pass_cap.safe)
+        self.assertIn("verifier_deobf_truncated", [f.rule_id for f in res_pass_cap.findings])
+
 
 class CliEndToEndTests(unittest.TestCase):
     def setUp(self) -> None:

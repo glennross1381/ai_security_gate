@@ -49,6 +49,7 @@ from .tier1.injections import (
     sanitize_untrusted_text,
 )
 from .tier1.normalization import (
+    MAX_INPUT_BYTES,
     _ASCII_CTRL_RE,
     _BASE64_CANDIDATE_RE,
     _CONFUSABLE_MAP,
@@ -69,6 +70,7 @@ from .tier1.normalization import (
     _extract_encoded_previews,
     _fold_confusables,
     _sub_counted,
+    check_input_size,
     extract_encoded_previews,
     normalize_for_security_scan,
 )
@@ -117,8 +119,10 @@ from .tier1.redaction import (
 )
 
 __all__ = [
+    "MAX_INPUT_BYTES",
     "SecurityGateError",
     "Tier1Result",
+    "check_input_size",
     "extract_encoded_previews",
     "inspect_html_hidden_text",
     "neutralize_structural_tags",

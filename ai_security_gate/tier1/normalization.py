@@ -65,11 +65,37 @@ _HEX_STRING_CANDIDATE_RE = re.compile(r"(?<![0-9A-Fa-f])(?:0x)?([0-9A-Fa-f]{24,4
 _UNICODE_TAG_CHAR_RE = re.compile(r"[\U000e0000-\U000e007f]")
 _PURE_HEX_RE = re.compile(r"^(?:0x)?[0-9A-Fa-f]{24,}$")
 
+MAX_INPUT_BYTES = 2_000_000
+
 _MAX_ENCODED_PREVIEWS = 24
 _MAX_CANDIDATES_PER_DECODER = 128
 _MAX_DECODE_DEPTH = 3
 _MAX_DECODE_OUTPUT_CHARS = 16384
 _MAX_TOTAL_DECODED_CHARS = 65536
+
+
+def check_input_size(
+    text: str,
+    max_input_bytes: int | None,
+    *,
+    label: str = "input",
+    error_cls: type[Exception] = ValueError,
+) -> None:
+    """Enforce a maximum UTF-8 byte length on untrusted text (None disables the limit)."""
+    if max_input_bytes is None:
+        return
+    if (
+        isinstance(max_input_bytes, bool)
+        or not isinstance(max_input_bytes, int)
+        or max_input_bytes <= 0
+    ):
+        raise ValueError("max_input_bytes must be a positive integer or None.")
+    if len(text) > max_input_bytes or (
+        len(text) > max_input_bytes // 4 and len(text.encode("utf-8")) > max_input_bytes
+    ):
+        raise error_cls(
+            f"{label} exceeded maximum allowed size of {max_input_bytes} UTF-8 bytes."
+        )
 
 
 def _sub_counted(

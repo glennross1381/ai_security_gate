@@ -21,11 +21,9 @@ from .llm_backend import (
     probe_lmstudio,
     probe_ollama,
 )
-from .tier1_regex import inspect_html_hidden_text, sanitize_untrusted_text
+from .tier1_regex import MAX_INPUT_BYTES, inspect_html_hidden_text, sanitize_untrusted_text
 from .tier2_local_llm import triage_untrusted_data
 from .tier3_verifier import verify_model_output
-
-MAX_INPUT_BYTES = 2_000_000  # 2 MiB bounded input cap
 
 
 def _configure_console_utf8() -> None:

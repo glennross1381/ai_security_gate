@@ -526,10 +526,11 @@ def inspect_html_hidden_text(html: str) -> tuple[list[str], list[str]]:
     """Inspect Windows CF_HTML or raw HTML for pinpoint, camouflaged, or CSS-hidden text."""
     if not html or not html.strip():
         return [], []
+    truncated = len(html) > _MAX_HTML_INSPECT_CHARS
     bounded = html[:_MAX_HTML_INSPECT_CHARS]
     first_tag = bounded.find("<")
     if first_tag < 0:
-        return [], []
+        return (["html_inspection_truncated"], []) if truncated else ([], [])
     doc = bounded[first_tag:]
     has_markers = bool(_CF_START_FRAGMENT_RE.search(doc))
     parser = _HiddenHtmlInspector(has_fragment_markers=has_markers)
@@ -539,7 +540,10 @@ def inspect_html_hidden_text(html: str) -> tuple[list[str], list[str]]:
         parser._flush_hidden_buf()
     except Exception:
         parser._flush_hidden_buf()
-    return parser.findings, parser.snippets
+    findings = parser.findings
+    if truncated and "html_inspection_truncated" not in findings:
+        findings.append("html_inspection_truncated")
+    return findings, parser.snippets
 
 
 def _strip_hidden_snippets(text: str, snippets: list[str]) -> str:

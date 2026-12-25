@@ -9,11 +9,13 @@ from .injections import (
     sanitize_untrusted_text,
 )
 from .normalization import (
+    MAX_INPUT_BYTES,
     _decode_base64_token,
     _decode_unicode_tags,
     _extract_encoded_previews,
     _fold_confusables,
     _sub_counted,
+    check_input_size,
     extract_encoded_previews,
     normalize_for_security_scan,
 )
@@ -26,8 +28,10 @@ from .redaction import (
 )
 
 __all__ = [
+    "MAX_INPUT_BYTES",
     "SecurityGateError",
     "Tier1Result",
+    "check_input_size",
     "extract_encoded_previews",
     "inspect_html_hidden_text",
     "neutralize_structural_tags",
