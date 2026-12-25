@@ -244,8 +244,36 @@ def _restrict_file_permissions(path: Path, *, fd: int | None = None) -> None:
 def _cross_process_lock(lock_path: Path) -> Iterator[None]:
     """Acquire an exclusive advisory lock on a sidecar file across processes."""
     if os.name == "nt":
-        is_new_lock = not lock_path.exists()
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        is_new_lock = False
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        try:
+            fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            is_new_lock = True
+        except FileExistsError:
+            lstat_res = os.lstat(lock_path)
+            if stat.S_ISLNK(lstat_res.st_mode) or (
+                getattr(lstat_res, "st_file_attributes", 0) & reparse_flag
+            ):
+                raise OSError(f"Audit lock path is a symlink or reparse point: {lock_path}")
+            if not stat.S_ISREG(lstat_res.st_mode):
+                raise OSError(f"Audit lock path is not a regular file: {lock_path}")
+            fd = os.open(str(lock_path), os.O_RDWR, 0o600)
+            try:
+                fd_stat = os.fstat(fd)
+                if not stat.S_ISREG(fd_stat.st_mode):
+                    raise OSError(f"Audit lock path is not a regular file: {lock_path}")
+                if (
+                    getattr(lstat_res, "st_ino", 0)
+                    and getattr(fd_stat, "st_ino", 0)
+                    and (lstat_res.st_dev, lstat_res.st_ino) != (fd_stat.st_dev, fd_stat.st_ino)
+                ):
+                    raise OSError(f"Audit lock path changed while opening: {lock_path}")
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
         locked = False
         try:
             if os.fstat(fd).st_size == 0:
@@ -381,11 +409,13 @@ def record_security_event(
     safe_payload = _sanitize_payload(payload if isinstance(payload, dict) else {})
     if not isinstance(safe_payload, dict):
         safe_payload = {}
+    safe_payload.pop("timestamp_utc", None)
+    safe_payload.pop("event", None)
 
     entry = {
+        **safe_payload,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "event": safe_event,
-        **safe_payload,
     }
     max_bytes = _parse_int_setting(sec_cfg, "audit_log_max_bytes", _DEFAULT_MAX_BYTES)
     backup_count = max(0, _parse_int_setting(sec_cfg, "audit_log_backup_count", _DEFAULT_BACKUP_COUNT))

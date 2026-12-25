@@ -8,10 +8,12 @@ import io
 import json
 import os
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest import mock
@@ -21,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ai_security_gate.audit import (  # noqa: E402
     _WARNED_AUDIT_ERRORS,
     _WARNED_GIT_AUDIT_PATHS,
+    _cross_process_lock,
     _restrict_file_permissions,
     default_audit_log_path,
     is_path_inside_git_repo,
@@ -1073,6 +1076,107 @@ class AuditLoggerTests(unittest.TestCase):
             ):
                 _restrict_file_permissions(sample_file)
                 mock_chmod.assert_called_once_with(sample_file, 0o600)
+
+    def test_reserved_metadata_keys_and_atomic_windows_lock_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audit_file = Path(tmp) / "meta_audit.jsonl"
+            cfg = {"security": {"audit_log_enabled": True, "audit_log_path": str(audit_file)}}
+            self.assertTrue(
+                record_security_event(
+                    "verify",
+                    {
+                        "timestamp_utc": "1999-01-01T00:00:00+00:00",
+                        "event": "spoofed_event",
+                        "safe": True,
+                    },
+                    cfg,
+                )
+            )
+            entry = json.loads(audit_file.read_text(encoding="utf-8").strip())
+            self.assertEqual(entry["event"], "verify")
+            self.assertNotEqual(entry["timestamp_utc"], "1999-01-01T00:00:00+00:00")
+            self.assertTrue(entry["safe"])
+
+            lock_path = Path(tmp) / "sidecar.lock"
+            fake_msvcrt = types.SimpleNamespace(LK_LOCK=1, LK_UNLCK=0, locking=mock.MagicMock())
+            reg_stat = types.SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o600,
+                st_file_attributes=0,
+                st_dev=1,
+                st_ino=100,
+                st_size=1,
+            )
+
+            # 1. Fresh atomic create (O_CREAT | O_EXCL) calls _restrict_file_permissions once.
+            with (
+                mock.patch("ai_security_gate.audit.os.name", "nt"),
+                mock.patch("ai_security_gate.audit.msvcrt", fake_msvcrt, create=True),
+                mock.patch("ai_security_gate.audit.os.open", return_value=11) as mock_open,
+                mock.patch("ai_security_gate.audit.os.fstat", return_value=reg_stat),
+                mock.patch("ai_security_gate.audit.os.lseek"),
+                mock.patch("ai_security_gate.audit.os.close") as mock_close,
+                mock.patch("ai_security_gate.audit._restrict_file_permissions") as mock_acl,
+            ):
+                with _cross_process_lock(lock_path):
+                    pass
+                mock_open.assert_called_once_with(
+                    str(lock_path),
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+                mock_acl.assert_called_once_with(lock_path)
+                mock_close.assert_called_once_with(11)
+
+            # 2. Existing reparse point rejected.
+            reparse_stat = types.SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o600,
+                st_file_attributes=0x400,
+                st_dev=1,
+                st_ino=100,
+            )
+            with (
+                mock.patch("ai_security_gate.audit.os.name", "nt"),
+                mock.patch("ai_security_gate.audit.os.open", side_effect=FileExistsError),
+                mock.patch("ai_security_gate.audit.os.lstat", return_value=reparse_stat),
+                self.assertRaises(OSError),
+            ):
+                with _cross_process_lock(lock_path):
+                    pass
+
+            # 3. Existing symlink rejected.
+            link_stat = types.SimpleNamespace(
+                st_mode=stat.S_IFLNK | 0o777,
+                st_file_attributes=0,
+                st_dev=1,
+                st_ino=100,
+            )
+            with (
+                mock.patch("ai_security_gate.audit.os.name", "nt"),
+                mock.patch("ai_security_gate.audit.os.open", side_effect=FileExistsError),
+                mock.patch("ai_security_gate.audit.os.lstat", return_value=link_stat),
+                self.assertRaises(OSError),
+            ):
+                with _cross_process_lock(lock_path):
+                    pass
+
+            # 4. (st_dev, st_ino) mismatch between lstat and fstat raises OSError and closes fd.
+            swapped_stat = types.SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o600,
+                st_file_attributes=0,
+                st_dev=1,
+                st_ino=999,
+            )
+            with (
+                mock.patch("ai_security_gate.audit.os.name", "nt"),
+                mock.patch("ai_security_gate.audit.os.open", side_effect=[FileExistsError, 17]),
+                mock.patch("ai_security_gate.audit.os.lstat", return_value=reg_stat),
+                mock.patch("ai_security_gate.audit.os.fstat", return_value=swapped_stat),
+                mock.patch("ai_security_gate.audit.os.close") as mock_close_swap,
+                self.assertRaises(OSError),
+            ):
+                with _cross_process_lock(lock_path):
+                    pass
+            mock_close_swap.assert_called_once_with(17)
 
 
 if __name__ == "__main__":
