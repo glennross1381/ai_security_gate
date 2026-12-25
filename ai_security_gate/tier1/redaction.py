@@ -54,6 +54,11 @@ _CC_RE = re.compile(
     r"|\d{13,19})"
     r"(?![A-Za-z0-9_/-]|\.\d)"
 )
+_SSN_LABELED_RE = re.compile(
+    r"(?i)(\b(?:ssn|social[ \t]+security(?:[ \t]+(?:number|num|no\.?))?)"
+    r"(?:[ \t]+is)?(?:[ \t]*[:=#][ \t]*|[ \t]+))"
+    r"(\d{3})[ -]?(\d{2})[ -]?(\d{4})(?![A-Za-z0-9_-])"
+)
 _SSN_RE = re.compile(r"(?<![A-Za-z0-9_-])(\d{3})-(\d{2})-(\d{4})(?![A-Za-z0-9_-])")
 _ROUTING_LABEL_RE = re.compile(
     r"(?i)(\b(?:routing(?:[ \t_-]+(?:number|num|no\.?))?"
@@ -321,6 +326,16 @@ def _replace_credit_card(match: re.Match[str]) -> str:
     return "[REDACTED:CREDIT_CARD]"
 
 
+def _replace_labeled_ssn(match: re.Match[str]) -> str:
+    prefix, area, group, serial = match.group(1), match.group(2), match.group(3), match.group(4)
+    area_i = int(area)
+    if area_i == 0 or area_i == 666 or area_i >= 900:
+        return match.group(0)
+    if group == "00" or serial == "0000":
+        return match.group(0)
+    return f"{prefix}[REDACTED:SSN]"
+
+
 def _replace_ssn(match: re.Match[str]) -> str:
     area, group, serial = match.group(1), match.group(2), match.group(3)
     area_i = int(area)
@@ -375,6 +390,7 @@ _SECRET_RULES: tuple[tuple[str, re.Pattern[str], str | Callable[[re.Match[str]],
 
 _PII_RULES: tuple[tuple[str, re.Pattern[str], str | Callable[[re.Match[str]], str]], ...] = (
     ("credit_card", _CC_RE, _replace_credit_card),
+    ("ssn", _SSN_LABELED_RE, _replace_labeled_ssn),
     ("ssn", _SSN_RE, _replace_ssn),
     ("routing_number", _ROUTING_LABEL_RE, _replace_labeled_routing),
     ("bank_account", _BANK_ACCOUNT_RE, _replace_bank_account),

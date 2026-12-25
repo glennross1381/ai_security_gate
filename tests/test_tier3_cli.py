@@ -693,6 +693,23 @@ class CliEndToEndTests(unittest.TestCase):
                 self.assertEqual(cmd_out.getvalue(), "", f"Expected empty stdout for {argv}")
                 self.assertIn("Error:", cmd_err.getvalue())
 
+    def test_ast_catches_getattr_and_alias_indirection(self) -> None:
+        evasions = [
+            ('import os\ngetattr(os, "system")("whoami")', "ast_shell_exec"),
+            ('import builtins\ngetattr(builtins, "exec")("print(1)")', "ast_dynamic_eval"),
+            ('import subprocess\ngetattr(subprocess, "run")(["id"], shell=True)', "ast_shell_exec"),
+            ('import os\nfn = os.system\nfn("whoami")', "ast_shell_exec"),
+            ('getattr(__import__("os"), "system")("whoami")', "ast_shell_exec"),
+        ]
+        for code, expected_rule in evasions:
+            res = verify_model_output(code)
+            self.assertFalse(res.safe, f"Expected AST block for: {code!r}")
+            self.assertIn(
+                expected_rule,
+                [f.rule_id for f in res.findings],
+                f"Expected {expected_rule} for: {code!r}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,7 +22,7 @@ What should have happened instead.
 ## Environment
 - OS: (Windows 10/11, macOS, Linux)
 - Python version: (e.g., 3.10, 3.11, 3.12, 3.13)
-- Package version or commit SHA: (e.g., `v1.2.0`)
+- Package version or commit SHA: (e.g., `v1.2.1`)
 - Tier 2 backend (if applicable): (`auto`, `lmstudio`, `ollama`, `lan`, `deterministic`)
 
 ## Additional Context

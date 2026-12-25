@@ -15,7 +15,12 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from .config import ALL_BACKEND_CHOICES, OFFLINE_BACKEND_ALIASES, VALID_BACKENDS
+from .config import (
+    ALL_BACKEND_CHOICES,
+    OFFLINE_BACKEND_ALIASES,
+    VALID_BACKENDS,
+    is_allowed_lan_api_key_env,
+)
 
 _MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
@@ -50,40 +55,6 @@ _METADATA_IPS = frozenset(
     }
 )
 
-_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
-_SAFE_TOKEN_ENV_RE = re.compile(r"^(?:LAN_LLM_API_KEY|[A-Z0-9_]{1,50}_(?:API_KEY|TOKEN|AUTH_TOKEN))$")
-_DENIED_TOKEN_ENV_NAMES = frozenset(
-    {
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "GITHUB_TOKEN",
-        "GH_TOKEN",
-        "GITLAB_TOKEN",
-        "HF_TOKEN",
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "STRIPE_API_KEY",
-        "SLACK_TOKEN",
-        "SLACK_BOT_TOKEN",
-        "NPM_TOKEN",
-        "PYPI_TOKEN",
-        "DATABASE_URL",
-        "PATH",
-        "HOME",
-        "USER",
-        "USERNAME",
-        "SHELL",
-        "COMSPEC",
-        "LD_PRELOAD",
-        "PYTHONPATH",
-        "SSH_AUTH_SOCK",
-    }
-)
-_DENIED_TOKEN_ENV_PREFIXES = ("AWS_", "AZURE_", "GCP_", "GOOGLE_")
-
-
 def _scrub_url_userinfo(url: str) -> str:
     """Mask embedded user:pass@ credentials before writing any URL to stderr."""
     try:
@@ -99,14 +70,8 @@ def _scrub_url_userinfo(url: str) -> str:
 
 
 def _is_allowed_token_env_name(env_name: str) -> bool:
-    """Allowlist LAN Bearer token env var names to prevent arbitrary env exfiltration."""
-    if not env_name or not _ENV_NAME_RE.match(env_name):
-        return False
-    if env_name in _DENIED_TOKEN_ENV_NAMES:
-        return False
-    if env_name.startswith(_DENIED_TOKEN_ENV_PREFIXES):
-        return False
-    return bool(_SAFE_TOKEN_ENV_RE.match(env_name))
+    """Allowlist LAN Bearer token env var names using config.py as single source of truth."""
+    return is_allowed_lan_api_key_env(env_name)
 
 
 class _NoRedirectError(urllib.error.HTTPError):
@@ -826,8 +791,9 @@ def _chat_openai_compat(
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
+            "reasoning_effort": "none",
         }
-        if effective_token:
+        try:
             resp = _http_json(
                 f"{clean_base}/chat/completions",
                 payload=payload,
@@ -835,13 +801,19 @@ def _chat_openai_compat(
                 bearer_token=effective_token,
                 pinned_ip=pinned_ip,
             )
-        else:
-            resp = _http_json(
-                f"{clean_base}/chat/completions",
-                payload=payload,
-                timeout=inf_timeout,
-                pinned_ip=pinned_ip,
-            )
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 422):
+                exc.close()
+                payload.pop("reasoning_effort", None)
+                resp = _http_json(
+                    f"{clean_base}/chat/completions",
+                    payload=payload,
+                    timeout=inf_timeout,
+                    bearer_token=effective_token,
+                    pinned_ip=pinned_ip,
+                )
+            else:
+                raise
         if not isinstance(resp, dict):
             return None
         choices = resp.get("choices")
@@ -880,17 +852,32 @@ def _chat_ollama(
         return None
     model_name, pinned_ip = probed
     try:
-        resp = _http_json(
-            f"{clean_base}/api/chat",
-            payload={
-                "model": model_name,
-                "messages": messages,
-                "stream": False,
-                "options": {"temperature": temperature, "num_predict": max_tokens},
-            },
-            timeout=inf_timeout,
-            pinned_ip=pinned_ip,
-        )
+        ol_payload: dict[str, Any] = {
+            "model": model_name,
+            "messages": messages,
+            "stream": False,
+            "think": False,
+            "options": {"temperature": temperature, "num_predict": max_tokens},
+        }
+        try:
+            resp = _http_json(
+                f"{clean_base}/api/chat",
+                payload=ol_payload,
+                timeout=inf_timeout,
+                pinned_ip=pinned_ip,
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 422):
+                exc.close()
+                ol_payload.pop("think", None)
+                resp = _http_json(
+                    f"{clean_base}/api/chat",
+                    payload=ol_payload,
+                    timeout=inf_timeout,
+                    pinned_ip=pinned_ip,
+                )
+            else:
+                raise
         if not isinstance(resp, dict):
             return None
         message = resp.get("message")

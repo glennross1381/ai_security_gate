@@ -608,11 +608,19 @@ def _collect_ast_bindings(
                         tainted_bools.add(name)
                     else:
                         const_bools[name] = bval
+                elif isinstance(val, ast.Attribute) and isinstance(val.value, ast.Name) and val.value.id in module_aliases:
+                    resolved_sym = f"{module_aliases[val.value.id]}.{val.attr}"
+                    if name in tainted_strings or (name in symbol_aliases and symbol_aliases[name] != resolved_sym):
+                        symbol_aliases.pop(name, None)
+                        tainted_strings.add(name)
+                    else:
+                        symbol_aliases[name] = resolved_sym
                 else:
                     const_strings.pop(name, None)
                     tainted_strings.add(name)
                     const_bools.pop(name, None)
                     tainted_bools.add(name)
+                    symbol_aliases.pop(name, None)
     return module_aliases, symbol_aliases, const_strings, const_bools
 
 
@@ -635,9 +643,28 @@ def _resolve_call_symbol(
     if isinstance(func, ast.Name):
         if func.id in symbol_aliases:
             return symbol_aliases[func.id]
-        if func.id in ("eval", "exec", "compile", "__import__"):
+        if func.id in ("eval", "exec", "compile", "__import__", "getattr"):
             return f"builtins.{func.id}"
         return None
+    if isinstance(func, ast.Call):
+        inner_sym = _resolve_call_symbol(func.func, module_aliases, symbol_aliases, const_strings)
+        if inner_sym == "builtins.getattr" and len(func.args) >= 2:
+            obj_arg = func.args[0]
+            attr_name = _resolve_const_str(func.args[1], const_strings)
+            if attr_name:
+                if isinstance(obj_arg, ast.Name) and obj_arg.id in module_aliases:
+                    return f"{module_aliases[obj_arg.id]}.{attr_name}"
+                if isinstance(obj_arg, ast.Name) and obj_arg.id == "builtins":
+                    return f"builtins.{attr_name}"
+                if isinstance(obj_arg, ast.Call):
+                    imp_sym = _resolve_call_symbol(
+                        obj_arg.func, module_aliases, symbol_aliases, const_strings
+                    )
+                    if imp_sym in ("builtins.__import__", "importlib.import_module"):
+                        name_arg = obj_arg.args[0] if obj_arg.args else _get_kwarg(obj_arg, "name")
+                        mod_name = _resolve_const_str(name_arg, const_strings)
+                        if mod_name:
+                            return f"{mod_name}.{attr_name}"
     if isinstance(func, ast.Attribute):
         if isinstance(func.value, ast.Name):
             mod = module_aliases.get(func.value.id)

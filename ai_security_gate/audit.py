@@ -363,7 +363,16 @@ def _parse_int_setting(sec_cfg: dict[str, Any], key: str, default: int) -> int:
 def _open_audit_file_append(log_path: Path) -> tuple[Any, bool, int | None]:
     """Open audit log safely for append; on POSIX reject symlinks atomically via O_NOFOLLOW."""
     if os.name == "nt":
-        is_new = not log_path.exists()
+        is_new = not os.path.lexists(log_path)
+        if not is_new:
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            lstat_res = os.lstat(log_path)
+            if stat.S_ISLNK(lstat_res.st_mode) or (
+                getattr(lstat_res, "st_file_attributes", 0) & reparse_flag
+            ):
+                raise OSError(f"Audit log path is a symlink or reparse point: {log_path}")
+            if not stat.S_ISREG(lstat_res.st_mode):
+                raise OSError(f"Audit log path is not a regular file: {log_path}")
         handle = log_path.open("a", encoding="utf-8")
         return handle, is_new, None
 

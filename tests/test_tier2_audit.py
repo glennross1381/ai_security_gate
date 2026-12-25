@@ -1178,6 +1178,52 @@ class AuditLoggerTests(unittest.TestCase):
                     pass
             mock_close_swap.assert_called_once_with(17)
 
+    def test_allowlist_single_source_and_reasoning_effort_retry(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CLOUDFLARE_API_KEY": "cf_secret_test_value",
+                "VAULT_TOKEN": "vault_secret_test_value",
+                "LAN_LLM_API_KEY": "allowed_lan_key",
+            },
+            clear=False,
+        ):
+            self.assertIsNone(get_lan_bearer_token({"llm": {"lan_api_key_env": "CLOUDFLARE_API_KEY"}}))
+            self.assertIsNone(get_lan_bearer_token({"llm": {"lan_api_key_env": "VAULT_TOKEN"}}))
+            self.assertEqual(
+                get_lan_bearer_token({"llm": {"lan_api_key_env": "LAN_LLM_API_KEY"}}),
+                "allowed_lan_key",
+            )
+
+        from ai_security_gate.llm_backend import _chat_openai_compat
+        import urllib.error
+
+        seen_payloads = []
+
+        def fake_http_json(url, payload=None, timeout=1.0, **kwargs):
+            seen_payloads.append(dict(payload or {}))
+            if len(seen_payloads) == 1:
+                raise urllib.error.HTTPError(url, 400, "Bad Request: unknown reasoning_effort", None, None)
+            return {"choices": [{"message": {"content": '{"suspicious": false, "risk": "low", "reason": "ok"}'}}]}
+
+        with (
+            mock.patch("ai_security_gate.llm_backend._probe_lmstudio_pinned", return_value=("m1", "127.0.0.1")),
+            mock.patch("ai_security_gate.llm_backend._http_json", side_effect=fake_http_json),
+        ):
+            res = _chat_openai_compat(
+                "http://127.0.0.1:1234/v1",
+                "m1",
+                [{"role": "user", "content": "hi"}],
+                0.5,
+                5.0,
+                0.0,
+                160,
+            )
+        self.assertIsNotNone(res)
+        self.assertEqual(len(seen_payloads), 2)
+        self.assertEqual(seen_payloads[0].get("reasoning_effort"), "none")
+        self.assertNotIn("reasoning_effort", seen_payloads[1])
+
 
 if __name__ == "__main__":
     unittest.main()

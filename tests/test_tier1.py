@@ -843,6 +843,16 @@ class Tier1InjectionAndHtmlTests(unittest.TestCase):
             self.assertEqual(clean.sanitized_text, benign)
             self.assertEqual(clean.injection_findings, [])
 
+    def test_labeled_ssn_formats_and_invalid_area_guard(self) -> None:
+        raw = "SSN: 123 45 6789 and Social Security Number: 123456789; invalid SSN: 900-12-3456"
+        res = sanitize_untrusted_text(raw, strict=False)
+        self.assertNotIn("123 45 6789", res.sanitized_text)
+        self.assertNotIn("123456789", res.sanitized_text)
+        self.assertIn("SSN: [REDACTED:SSN]", res.sanitized_text)
+        self.assertIn("Social Security Number: [REDACTED:SSN]", res.sanitized_text)
+        self.assertIn("900-12-3456", res.sanitized_text)
+        self.assertEqual(res.redaction_counts.get("ssn"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
