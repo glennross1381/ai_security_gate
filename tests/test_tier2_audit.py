@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -491,13 +491,32 @@ class AuditLoggerTests(unittest.TestCase):
         rel_cfg = {"security": {"audit_log_path": "logs/custom.jsonl"}}
         self.assertEqual(resolve_audit_log_path(rel_cfg), PROJECT_ROOT / "logs" / "custom.jsonl")
 
+        class FakeWindowsPath:
+            @staticmethod
+            def home() -> PureWindowsPath:
+                return PureWindowsPath(r"C:\Users\testuser")
+
+            def __new__(cls, value: str) -> PureWindowsPath:
+                return PureWindowsPath(value)
+
         with (
             mock.patch("ai_security_gate.audit.os.name", "nt"),
+            mock.patch("ai_security_gate.audit.Path", FakeWindowsPath),
             mock.patch.dict(os.environ, {"LOCALAPPDATA": r"C:\TempLocalAppData"}, clear=False),
         ):
             self.assertEqual(
                 default_audit_log_path(),
-                Path(r"C:\TempLocalAppData") / "ai_security_gate" / "security_audit.jsonl",
+                PureWindowsPath(r"C:\TempLocalAppData\ai_security_gate\security_audit.jsonl"),
+            )
+
+        with (
+            mock.patch("ai_security_gate.audit.os.name", "nt"),
+            mock.patch("ai_security_gate.audit.Path", FakeWindowsPath),
+            mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}, clear=False),
+        ):
+            self.assertEqual(
+                default_audit_log_path(),
+                PureWindowsPath(r"C:\Users\testuser\AppData\Local\ai_security_gate\security_audit.jsonl"),
             )
 
         class FakePosixPath:
